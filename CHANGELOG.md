@@ -4,6 +4,12 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.18.7-r32 for OpenWrt 25.12.7 - 2026-12-28
+
+### Added
+
+- Packages for OpenWrt 25.12.7, built with its SDK. They are the same r32 as for the other releases, so routers on earlier releases see no upgrade.
+
 ## 1.18.7-r32 - 2026-11-24
 
 ### Changed

@@ -46,7 +46,7 @@ Only official OpenWrt firmware is supported. Vendor firmware has different kerne
 
 | Architecture | OpenWrt | Built | Installed in a container |
 |---|---|---|---|
-| `aarch64_cortex-a53` | 25.12.0 to 25.12.6 | Yes | Yes, in an `aarch64_generic` image |
+| `aarch64_cortex-a53` | 25.12.0 to 25.12.7 | Yes | Yes, in an `aarch64_generic` image |
 
 Use the latest supported 25.12.x release for security fixes. Packages for older releases remain available for existing installations.
 
