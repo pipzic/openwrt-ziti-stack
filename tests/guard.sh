@@ -269,8 +269,12 @@ expect_equal "lower case end to end" "$(verbosity_for "$(checked_log_level none)
 # ---- the init script: start_service and reload_service use the checked level ----
 echo "init script: start_service, reload_service"
 
+# The sourced init script reads these three; shellcheck cannot see that use.
+# shellcheck disable=SC2034
 STOP_MARK="$T/ziti-stopped"
+# shellcheck disable=SC2034
 START_MARK="$T/ziti-started"
+# shellcheck disable=SC2034
 RESOLV_DIR="$T/resolv"
 PROG="$T/prog-stub"
 PROG_OUT="$T/prog.out"
