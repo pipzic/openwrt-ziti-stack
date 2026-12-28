@@ -1,0 +1,52 @@
+name: new-release
+
+# Looks for a new stable OpenWrt 25.12.x release once a day. When one is fully published, it runs
+# the whole build workflow for every release including the new one: build, sign, test the lot,
+# deploy the feed, and only after that record the release in versions.env. If anything fails the
+# run fails (GitHub emails the owner), nothing is committed (a failure of the deployment leaves
+# master without the release), and the next daily run starts over.
+#
+# The commit is made inside the called workflow because a push made with GITHUB_TOKEN does not
+# start other workflows; only workflow_call and workflow_dispatch work from one.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# A second detection must not start while the first one is still building the same release.
+concurrency:
+  group: new-release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      new: ${{ steps.detect.outputs.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A failure of the script (network, unreadable listing) fails the step: "unknown" is never
+      # reported as "nothing new".
+      - id: detect
+        run: |
+          new="$(sh scripts/detect-releases.sh)"
+          printf 'new=%s\n' "$(printf '%s' "$new" | tr '\n' ' ' | sed 's/ $//')" >> "$GITHUB_OUTPUT"
+          printf 'new releases: %s\n' "${new:-none}"
+
+  release:
+    needs: detect
+    if: needs.detect.outputs.new != ''
+    # The called workflow asks for these for its deploy (pages, id-token) and record (contents)
+    # jobs; its build, sign and test jobs lower them to what they need.
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/build.yml
+    with:
+      new_releases: ${{ needs.detect.outputs.new }}
+    secrets: inherit

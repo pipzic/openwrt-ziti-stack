@@ -5,6 +5,14 @@ on:
     branches: [master]
     paths-ignore: ['**.md', 'LICENSE', 'NOTICE', 'install.sh']
   workflow_dispatch:
+  # Called by new-release.yml with the releases it found. They are added to the release list
+  # for this run only (the config job), and committed after the tests pass (the record job).
+  workflow_call:
+    inputs:
+      new_releases:
+        description: Space-separated new OpenWrt releases to build, test and then record
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -27,11 +35,18 @@ jobs:
       - name: Lint and unit-test the shell code
         run: |
           shellcheck -s dash -S warning packages/ziti-edge-tunnel/files/usr/libexec/ziti-boot-guard \
-            tests/guard.sh tests/bin/jsonfilter scripts/test-binary.sh scripts/test-in-rootfs.sh
+            tests/guard.sh tests/bin/jsonfilter scripts/test-binary.sh scripts/test-in-rootfs.sh \
+            tests/releases.sh scripts/detect-releases.sh scripts/add-releases.sh
           sh tests/guard.sh
           dash tests/guard.sh
+          sh tests/releases.sh
+          dash tests/releases.sh
       - id: read
+        env:
+          NEW_RELEASES: ${{ inputs.new_releases }}
         run: |
+          # shellcheck disable=SC2086 # the input is a list of release numbers; the script validates each
+          [ -z "$NEW_RELEASES" ] || sh scripts/add-releases.sh $NEW_RELEASES
           . ./versions.env
           printf 'releases=%s\n' "$(printf '%s\n' $RELEASES | jq -Rsc 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
 
@@ -48,6 +63,15 @@ jobs:
         release: ${{ fromJSON(needs.config.outputs.releases) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The new releases exist only in the working copy of each job (versions.env on the branch
+      # changes after the deployment, in the record job), and every job that reads versions.env needs them.
+      - name: Add the new releases
+        if: inputs.new_releases != ''
+        env:
+          NEW_RELEASES: ${{ inputs.new_releases }}
+        run: |
+          # shellcheck disable=SC2086 # the input is a list of release numbers; the script validates each
+          sh scripts/add-releases.sh $NEW_RELEASES
       - run: docker build --platform linux/amd64 --tag openwrt-ziti-stack-builder .
       - name: Build packages
         run: |
@@ -70,6 +94,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The new releases exist only in the working copy of each job (versions.env on the branch
+      # changes after the deployment, in the record job), and every job that reads versions.env needs them.
+      - name: Add the new releases
+        if: inputs.new_releases != ''
+        env:
+          NEW_RELEASES: ${{ inputs.new_releases }}
+        run: |
+          # shellcheck disable=SC2086 # the input is a list of release numbers; the script validates each
+          sh scripts/add-releases.sh $NEW_RELEASES
       - run: docker build --platform linux/amd64 --tag openwrt-ziti-stack-builder .
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -103,6 +136,15 @@ jobs:
         release: ${{ fromJSON(needs.config.outputs.releases) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The new releases exist only in the working copy of each job (versions.env on the branch
+      # changes after the deployment, in the record job), and every job that reads versions.env needs them.
+      - name: Add the new releases
+        if: inputs.new_releases != ''
+        env:
+          NEW_RELEASES: ${{ inputs.new_releases }}
+        run: |
+          # shellcheck disable=SC2086 # the input is a list of release numbers; the script validates each
+          sh scripts/add-releases.sh $NEW_RELEASES
       - run: docker build --tag openwrt-ziti-stack-builder .
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -117,7 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     permissions:
       pages: write
       id-token: write
@@ -129,5 +171,38 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: feed
+      #!NOTE: deploy-pages sometimes does not see the github-pages artifact that the step above has just
+      # uploaded ("No artifacts named github-pages were found"); the second attempt after a pause succeeds.
       - id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+      - id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # A release found by new-release.yml is written to versions.env only now: every build and test
+  # passed and the feed with the release is live. A failed deployment therefore never leaves master
+  # listing a release that the feed lacks (the daily detection still finds it new and starts over).
+  # The commit is made on the commit that the run built and tested; if master has moved since, the
+  # push is refused (not a fast-forward), the run fails, and the next daily run starts over. Only
+  # the default branch is recorded: a manual run of another branch changes nothing there.
+  record:
+    if: inputs.new_releases != '' && github.ref == 'refs/heads/master'
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add the releases to versions.env
+        env:
+          NEW_RELEASES: ${{ inputs.new_releases }}
+        run: |
+          # shellcheck disable=SC2086 # the input is a list of release numbers; the script validates each
+          sh scripts/add-releases.sh $NEW_RELEASES
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --all --message "Build for OpenWrt $NEW_RELEASES"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

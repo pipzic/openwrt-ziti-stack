@@ -28,10 +28,7 @@ SDK_DIR="$(unpack_sdk "$SDK_ARCHIVE" "$WORK_DIR")"
 APK="$SDK_DIR/staging_dir/host/bin/apk"
 
 # Only the expected release directories may exist.
-expected_dirs="$(printf "$feed/%s\n" $RELEASES | sort)"
-actual_dirs="$(find "$feed" -mindepth 1 -maxdepth 1 | sort)"
-[[ "$actual_dirs" == "$expected_dirs" ]] \
-  || die "unexpected feed layout: $(printf '%s ' $actual_dirs)"
+check_feed_layout "$feed"
 
 for release in $RELEASES; do
   dir="$feed/$release/$ARCH"

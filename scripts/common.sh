@@ -4,8 +4,9 @@
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DOWNLOADS="https://downloads.openwrt.org/releases"
 
+# VERSIONS_FILE is overridden by tests only.
 # shellcheck source=/dev/null
-source "$ROOT/versions.env"
+source "${VERSIONS_FILE:-$ROOT/versions.env}"
 
 die() {
   printf '%s\n' "$*" >&2
@@ -59,4 +60,15 @@ unpack_sdk() {
   sdk="$(find "$2" -mindepth 1 -maxdepth 1 -type d -name 'openwrt-sdk-*' -print -quit)"
   [[ -n "$sdk" && -x "$sdk/scripts/feeds" ]] || die "unexpected SDK layout in $1"
   printf '%s\n' "$sdk"
+}
+
+# Only the release directories of RELEASES may exist in a feed directory.
+#   check_feed_layout <feed-dir>
+check_feed_layout() {
+  local expected actual
+  # shellcheck disable=SC2059,SC2086 # one path per release; the list is split on purpose
+  expected="$(printf "$1/%s\n" $RELEASES | sort)"
+  actual="$(find "$1" -mindepth 1 -maxdepth 1 | sort)"
+  [[ "$actual" == "$expected" ]] \
+    || die "unexpected feed layout: $(printf '%s' "$actual" | tr '\n' ' ')"
 }

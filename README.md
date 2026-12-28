@@ -46,7 +46,7 @@ Only official OpenWrt firmware is supported. Vendor firmware has different kerne
 
 | Architecture | OpenWrt | Built | Installed in a container |
 |---|---|---|---|
-| `aarch64_cortex-a53` | 25.12.0 to 25.12.7 | Yes | Yes, in an `aarch64_generic` image |
+| `aarch64_cortex-a53` | every 25.12.x listed in `RELEASES` of [`versions.env`](versions.env) | Yes | Yes, in an `aarch64_generic` image |
 
 Use the latest supported 25.12.x release for security fixes. Packages for older releases remain available for existing installations.
 
@@ -410,6 +410,7 @@ CI runs these before it publishes anything. Every patch and every changed script
 - **Build guards** (`packages/ziti-edge-tunnel/Makefile`): after each patch the build checks every patched line with `grep -Fqx`, so a hunk that no longer applies stops the build.
 - **Binary tests** (`scripts/test-binary.sh`): run on the package from the signed feed, inside an OpenWrt rootfs container, for every release. They scan the binary and start the tunneler without a tun device.
 - **Unit tests** (`tests/guard.sh`): run under `sh` and `dash` in the config job, and under BusyBox with OpenWrt's `jsonfilter` in the container. Run them locally with `sh tests/guard.sh` (needs `python3` for the `jsonfilter` stand-in in `tests/bin`).
+- **Release detection tests** (`tests/releases.sh`): run under `sh` and `dash` in the config job. They check `scripts/detect-releases.sh` against a fake download server (new, release candidate, partly published, known, older and several new releases, a network or listing error, HTTP 403/5xx and a server that ignores `Range`) and the feed layout check of the signing job and `scripts/add-releases.sh`. See [New OpenWrt releases](#new-openwrt-releases).
 
 | Change | Build guard | Binary or unit test |
 |---|---|---|
@@ -423,6 +424,14 @@ CI runs these before it publishes anything. Every patch and every changed script
 | `ziti-boot-guard` reads the 1.22 dump (`Data.Dumps`) and the 1.18 dump (`Data[...]`) | | `tests/guard.sh`: both layouts, no identity, two identities |
 | Count of authenticated identities in a pretty-printed dump | | `tests/guard.sh`: two identities, one authenticated, none |
 | `checked_log_level` and `verbosity_for` in the init script | | `tests/guard.sh`: every level in both cases, an unknown or empty value, `NONE`; `start_service` and `reload_service` run with mocks (the checked level reaches `set_log_level` and `--verbose`) |
+
+## New OpenWrt releases
+
+New stable 25.12.x releases are added automatically. The `new-release` workflow runs every day (and on demand from the Actions tab). It reads the release list on downloads.openwrt.org and ignores release candidates and snapshots. A release counts only when everything the build and the tests read is published: the signed checksums, the SDK, the test rootfs and every package index that the build and the test rootfs read (including the kmods and the `aarch64_generic` feeds). Only releases newer than the newest one in `RELEASES` count, and an unfinished release holds back the ones after it. The detection is `scripts/detect-releases.sh`, with its own tests in `tests/releases.sh`.
+
+For a new release the workflow runs the whole build for all releases: build, sign, install, tamper and binary tests in a container. Only after every test passes does it publish the feed and then add the release to `RELEASES` in `versions.env` (a commit by `github-actions[bot]` on `master`). If something fails, the run fails and GitHub emails the owner; nothing is committed, and the next daily run tries again. If the deployment fails, `master` does not list the release, so the next run finds it new and builds it again.
+
+If a run fails, open it in the Actions tab and read the failed job. Typical causes: the release's files are not fully published yet (it fixes itself), the new release needs a package or patch change (fix it and push; a normal push builds all releases), or `master` moved during the run (start `new-release` again). To add a release by hand, put it into `RELEASES` in `versions.env` and push. GitHub stops scheduled workflows in a repository without activity for 60 days, silently and without an email: if you have seen no run for about two months, start `new-release` by hand or push a commit to enable it again. A scheduled run that waits behind another deployment can be cancelled by a newer push build (it shows as cancelled, without an email); the next day's run tries again.
 
 ## Trust model
 
