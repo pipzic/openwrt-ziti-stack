@@ -1,8 +1,23 @@
 # Changelog
 
-Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for example `1.18.7-r22`. The first part is the version of the upstream tunneler. The `r` number goes up with every change to the packages, because `apk` upgrades only to a higher version.
+Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for example `1.22.1-r33`. The first part is the version of the upstream tunneler. The `r` number goes up with every change to the packages, because `apk` upgrades only to a higher version.
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
+
+## 1.22.1-r33 - 2026-12-28
+
+### Changed
+
+- The tunneler is upgraded from 1.18.7 to 1.22.1. It brings OpenZiti SDK 1.22.1 and tlsuv 0.46.3 (was 0.42.4), so connection and TLS handling, error texts and reconnect timing can differ from before.
+- A CA bundle in an identity that cannot be loaded now fails the identity (`ZITI_INVALID_CONFIG`) instead of silently using the router's system certificates, as upstream changed in 1.20.0.
+- `set_log_level` reports an unknown level as an error instead of ignoring it.
+- The `log_level` setting in `/etc/config/ziti` is checked on start and reload. An unknown value is reported in the system log (tag `ziti`) and INFO is used. Accepted levels are NONE, ERROR, WARN, INFO, DEBUG, VERBOSE and TRACE, in any letter case; start and reload now treat them the same.
+- The logging patch is rebuilt for the new source; the lines moved to DEBUG are the same as in r30.
+- Every patch and the changed scripts now have tests that fail when a change is lost: a build guard for each patched line, binary checks and a run of the tunneler on the package from the feed, and unit tests for the guard and the init script. See the Tests section of the README.
+
+### Fixed
+
+- The guard reads the identity state in the new answer format of the tunneler's dump command. Without this every identity would have shown as not connected. The old format is still read, for a tunneler process that has not been restarted since the upgrade.
 
 ## 1.18.7-r32 for OpenWrt 25.12.7 - 2026-12-28
 

@@ -27,7 +27,23 @@ verbosity_for() {
 		DEBUG)   echo 4 ;;
 		WARN)    echo 2 ;;
 		ERROR)   echo 1 ;;
+		NONE)    echo 0 ;;
 		*)       echo 3 ;;
+	esac
+}
+
+# Print the uci log_level when the tunneler knows it, else warn and print INFO.
+# Since ZET 1.20.0 set_log_level rejects an unknown level, and reload_service
+# discards its output, so a typo would otherwise be dropped silently.
+checked_log_level() {
+	local up
+	up=$(echo "$1" | tr 'a-z' 'A-Z')
+	case "$up" in
+		NONE|ERROR|WARN|INFO|DEBUG|VERBOSE|TRACE)
+			echo "$up" ;;
+		*)
+			logger -t ziti "unknown log_level '$1' in /etc/config/ziti; using INFO"
+			echo INFO ;;
 	esac
 }
 
@@ -45,6 +61,7 @@ start_service() {
 	local log_level
 	config_load ziti
 	config_get log_level main log_level INFO
+	log_level=$(checked_log_level "$log_level")
 
 	rm -f "$STOP_MARK"
 	date +%s > "$START_MARK"
@@ -83,6 +100,7 @@ reload_service() {
 	local log_level
 	config_load ziti
 	config_get log_level main log_level INFO
+	log_level=$(checked_log_level "$log_level")
 	"$PROG" set_log_level -l "$log_level" >/dev/null 2>&1
 }
 

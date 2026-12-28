@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stand-in for OpenWrt's jsonfilter on hosts that lack it (CI runners, a laptop).
+exec "${ZITI_TEST_PYTHON:-python3}" "${0%/*}/jsonfilter.py" "$@"

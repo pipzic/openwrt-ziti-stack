@@ -12,7 +12,7 @@ This project:
 
 - builds packages for the listed 25.12.x releases and publishes a signed feed for installation and updates with `apk`;
 - fixes what stops the upstream packages from working on a clean 25.12 system: the libuv version, the missing `curl` dependency, and the `opkg` calls in the web interface;
-- tests package installation, signature checks, and detection of modified packages in containers before publishing.
+- tests package installation, signature checks, detection of modified packages, and every patch in the built binary in containers before publishing (see [Tests](#tests)).
 
 ## What OpenZiti does on a router
 
@@ -391,7 +391,7 @@ rm /etc/apk/repositories.d/openwrt-ziti-stack.list /etc/apk/keys/openwrt-ziti-st
 ## Differences from upstream
 
 - Built for OpenWrt 25.12 and `apk`, from a copy of upstream commit `f54a5d7` kept in this repository.
-- `ziti-edge-tunnel` 1.18.7, with a guard for libuv older than 1.50, because OpenWrt 25.12 ships 1.48.
+- `ziti-edge-tunnel` 1.22.1, with a guard for libuv older than 1.50, because OpenWrt 25.12 ships 1.48.
 - `ziti-edge-tunnel` depends on `curl`, which the watchdog uses for its checks.
 - The web interface's update check uses `apk`.
 - The full and split modes are gone, and a new watchdog keeps the tunnel running through failures.
@@ -402,6 +402,27 @@ rm /etc/apk/repositories.d/openwrt-ziti-stack.list /etc/apk/keys/openwrt-ziti-st
 - The web interface includes a Russian translation.
 
 The modified packages are in [`packages/`](packages/).
+
+## Tests
+
+CI runs these before it publishes anything. Every patch and every changed script has a test that fails when the change is lost.
+
+- **Build guards** (`packages/ziti-edge-tunnel/Makefile`): after each patch the build checks every patched line with `grep -Fqx`, so a hunk that no longer applies stops the build.
+- **Binary tests** (`scripts/test-binary.sh`): run on the package from the signed feed, inside an OpenWrt rootfs container, for every release. They scan the binary and start the tunneler without a tun device.
+- **Unit tests** (`tests/guard.sh`): run under `sh` and `dash` in the config job, and under BusyBox with OpenWrt's `jsonfilter` in the container. Run them locally with `sh tests/guard.sh` (needs `python3` for the `jsonfilter` stand-in in `tests/bin`).
+
+| Change | Build guard | Binary or unit test |
+|---|---|---|
+| Syslog writer with real priorities (`syslog-log-levels.patch`) | the includes, the writer, `openlog`, `log_fn` | the binary imports `openlog` and `syslog`; at run time every log line's priority matches its level |
+| "ziti dump started/finished" at DEBUG | both lines | at `-v 3` `ziti-edge-tunnel dump` logs neither; at `-v 4` it logs each once, at DEBUG |
+| "found record" at DEBUG | the line in `ziti_dns.c` | build guard only: it needs a DNS answer for a real service |
+| "inbound data on closed connection" at DEBUG (`closed-connection-debug.patch`) | the line in `connect.c` | build guard only: it needs a live edge router |
+| "unknown connection" at DEBUG for data only (`unknown-connection-data-debug.patch`) | the condition, the DEBUG and the WARN call | build guard only: it needs a live edge router |
+| No `uv_thread_setname` before libuv 1.50 (`libuv-before-1.50.patch`) | the unpatched call count, both `#if` lines | no `uv_thread_setname` in the binary; `ziti-edge-tunnel version` runs |
+| `TCP_USER_TIMEOUT` of 15 s on controller connections (`controller-user-timeout.patch`) | the includes, the `#if`, the value, the `setsockopt` call | the binary holds exactly one `setsockopt(IPPROTO_TCP, TCP_USER_TIMEOUT, 15000)` call site |
+| `ziti-boot-guard` reads the 1.22 dump (`Data.Dumps`) and the 1.18 dump (`Data[...]`) | | `tests/guard.sh`: both layouts, no identity, two identities |
+| Count of authenticated identities in a pretty-printed dump | | `tests/guard.sh`: two identities, one authenticated, none |
+| `checked_log_level` and `verbosity_for` in the init script | | `tests/guard.sh`: every level in both cases, an unknown or empty value, `NONE`; `start_service` and `reload_service` run with mocks (the checked level reaches `set_log_level` and `--verbose`) |
 
 ## Trust model
 

@@ -39,10 +39,10 @@
              tunnel_ziti_dump dump = {0};
              if (cmd->data != NULL && parse_tunnel_ziti_dump(&dump, cmd->data, strlen(cmd->data)) < 0) {
                  result.success = false;
-@@ -395,7 +395,7 @@
-                 result.error = errorMsg;
-                 ZITI_LOG(WARN, "%s", result.error);
+@@ -443,7 +443,7 @@
              }
+             json_object_put(dumps);
+             free_tunnel_ziti_dump_result(&res);
 -            ZITI_LOG(INFO, "ziti dump finished ");
 +            ZITI_LOG(DEBUG, "ziti dump finished ");
              free_tunnel_ziti_dump(&dump);

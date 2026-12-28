@@ -117,14 +117,38 @@ define Build/Configure
 	$(CP) ./files/cmake-shims/unofficial-sodium/unofficial-sodiumConfig.cmake \
 		$(PKG_BUILD_DIR)/.cmake-shims/unofficial-sodium/
 	$(call ziti_apply_patch,$(PKG_BUILD_DIR),/opt/openwrt-ziti-stack/patches/ziti-tunnel-sdk-c/syslog-log-levels.patch)
+	# One strict guard per patched line: a hunk that no longer applies, or that moved,
+	# stops the build instead of shipping an unpatched binary.
+	grep -Fqx '#include <syslog.h>' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx 'static void syslog_log_writer(int level, const char *loc, const char *msg, size_t msglen) {' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    static const int priorities[] = { LOG_ERR, LOG_ERR, LOG_WARNING, LOG_INFO, LOG_DEBUG, LOG_DEBUG, LOG_DEBUG };' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    static const char *const labels[] = { "NONE", "ERROR", "WARN", "INFO", "DEBUG", "VERBOSE", "TRACE" };' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    syslog(priorities[i], "%7s %s %.*s", labels[i], loc, (int) msglen, msg);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
 	grep -Fqx '    openlog("ziti-edge-tunnel", LOG_PID, LOG_DAEMON);' \
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    log_fn = syslog_log_writer;' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '            ZITI_LOG(DEBUG, "ziti dump started ");' \
+		$(PKG_BUILD_DIR)/lib/ziti-tunnel-cbs/ziti_tunnel_ctrl.c
+	grep -Fqx '            ZITI_LOG(DEBUG, "ziti dump finished ");' \
+		$(PKG_BUILD_DIR)/lib/ziti-tunnel-cbs/ziti_tunnel_ctrl.c
+	grep -Fqx '            ZITI_LOG(DEBUG, "found record[%s] for query[%d:%s]", a->data,' \
+		$(PKG_BUILD_DIR)/lib/ziti-tunnel-cbs/ziti_dns.c
 	$(call Build/Configure/Default)
 	$(call ziti_apply_patch,$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src,/opt/openwrt-ziti-stack/patches/ziti-sdk-c/closed-connection-debug.patch)
 	grep -Fqx '        CONN_LOG(DEBUG, "inbound data on closed connection");' \
 		$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/connect.c
 	$(call ziti_apply_patch,$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src,/opt/openwrt-ziti-stack/patches/ziti-sdk-c/unknown-connection-data-debug.patch)
 	grep -Fqx '                if (has_conn_id && ct == ContentTypeData) {' \
+		$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/channel.c
+	grep -Fqx '                    CH_LOG(DEBUG, "received message without conn_id or for unknown connection ct[%s] conn_id[%d]",' \
+		$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/channel.c
+	grep -Fqx '                    CH_LOG(WARN, "received message without conn_id or for unknown connection ct[%s] conn_id[%d]",' \
 		$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/channel.c
 	test -f $(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/zitilib/daemon.c
 	grep -Fxc '    uv_thread_setname("zitilib-daemon");' $(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/zitilib/daemon.c | grep -qx '1'
@@ -135,6 +159,12 @@ define Build/Configure
 		$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/zitilib/daemon.c
 	test -f $(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
 	$(call ziti_apply_patch,$(PKG_BUILD_DIR)/_deps/tlsuv-src,/opt/openwrt-ziti-stack/patches/tlsuv/controller-user-timeout.patch)
+	grep -Fqx '#include <netinet/tcp.h>' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '#if defined(TCP_USER_TIMEOUT)' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '        unsigned int user_timeout_ms = 15000;' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
 	grep -Fqx '        setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, (const void *) &user_timeout_ms, sizeof(user_timeout_ms));' \
 		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
 endef

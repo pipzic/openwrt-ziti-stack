@@ -22,6 +22,14 @@ jobs:
       releases: ${{ steps.read.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Unit tests of the guard and the init script, and a lint of the shell code the
+      # package ships and tests. The tests need dash and python3 (the jsonfilter stand-in).
+      - name: Lint and unit-test the shell code
+        run: |
+          shellcheck -s dash -S warning packages/ziti-edge-tunnel/files/usr/libexec/ziti-boot-guard \
+            tests/guard.sh tests/bin/jsonfilter scripts/test-binary.sh scripts/test-in-rootfs.sh
+          sh tests/guard.sh
+          dash tests/guard.sh
       - id: read
         run: |
           . ./versions.env
@@ -100,6 +108,8 @@ jobs:
         with:
           name: feed
           path: feed
+      # Install, signature and tamper tests, then scripts/test-binary.sh on the package from
+      # the feed (every patch, at run time) and tests/guard.sh under BusyBox.
       - run: scripts/test.sh "${{ matrix.release }}" feed
 
   deploy:

@@ -9,6 +9,9 @@ feed="$(cd "${2:?usage: test.sh <release> <feed-dir>}" && pwd)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="openwrt-ziti-stack-test:$release"
 
+# The version the feed's package must report; EXPECT_ZET_VERSION overrides it to test an older feed.
+expect_version="${EXPECT_ZET_VERSION:-$(. "$ROOT/versions.env" && echo "$ZET_VERSION")}"
+
 # Official rootfs archive, verified through its signed sha256sums. OpenWrt's
 # Docker Hub images carry a non-standard platform label that docker run rejects.
 work="$(mktemp -d)"
@@ -19,10 +22,11 @@ docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$work:/out"
   _ "$release"
 docker import --platform linux/arm64 "$work"/openwrt-*-rootfs.tar.gz "$IMAGE" >/dev/null
 
-for test_case in install wrong-key tampered; do
+for test_case in install wrong-key tampered binary guard-unit; do
   printf '=== %s: %s\n' "$release" "$test_case"
   docker run --rm --platform linux/arm64 \
-    --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" \
+    --env "ZET_VERSION=$expect_version" \
+    --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" --volume "$ROOT:/repo:ro" \
     "$IMAGE" /bin/sh /test/test-in-rootfs.sh "$test_case" "$release"
 done
 docker rmi "$IMAGE" >/dev/null

@@ -114,10 +114,31 @@ case_tampered() {
 	fi
 }
 
+# The built binary carries every patch: static scan of the file from the feed, and the
+# tunneler run without an identity (scripts/test-binary.sh explains each check).
+case_binary() {
+	prepare
+	trust_feed
+	use_feed "$FEED"
+	apk update
+	apk add --no-scripts ziti-edge-tunnel
+	set -- "$FEED"/ziti-edge-tunnel-*.apk
+	[ -f "$1" ] || fail "no ziti-edge-tunnel package in $FEED"
+	/bin/sh /test/test-binary.sh --runtime --expect-version "${ZET_VERSION:?ZET_VERSION is not set}" "$1"
+}
+
+# The unit tests of the guard and init script under BusyBox ash, with OpenWrt's jsonfilter.
+case_guard_unit() {
+	prepare
+	USE_REAL_JSONFILTER=1 /bin/sh /repo/tests/guard.sh
+}
+
 case "$test_case" in
 	install)   case_install ;;
 	wrong-key) case_wrong_key ;;
 	tampered)  case_tampered ;;
+	binary)    case_binary ;;
+	guard-unit) case_guard_unit ;;
 	*)         fail "unknown test case: $test_case" ;;
 esac
 echo "PASS: $test_case on $release"

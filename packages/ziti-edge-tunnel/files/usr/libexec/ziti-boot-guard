@@ -1874,8 +1874,11 @@ identities_json() {
 		elif [ "$running" != 1 ]; then
 			st=stopped
 		else
-			# The dump holds one text block per identity, in a JSON string.
-			block=$(jsonfilter -i "$dump" -e "@.Data[\"$f\"]" 2>/dev/null)
+			# The dump holds one text block per identity, in a JSON string. Since ZET 1.22
+			# they sit under Data.Dumps; a tunnel process still running from before the
+			# upgrade answers with the old Data[identity] layout.
+			block=$(jsonfilter -i "$dump" -e "@.Data.Dumps[\"$f\"]" 2>/dev/null)
+			[ -n "$block" ] || block=$(jsonfilter -i "$dump" -e "@.Data[\"$f\"]" 2>/dev/null)
 			case "$block" in
 				*'auth_state[FullyAuthenticated]'*'connected[Y]'*) st=active ;;
 				*) st=no-connection ;;
@@ -2103,6 +2106,8 @@ cmd_state() {
 }
 
 # ---- entry point ----
+# tests/guard.sh sets this and sources the file to call single functions; nothing runs then.
+[ -z "${ZITI_GUARD_SOURCE_ONLY:-}" ] || return 0
 case "${1:-}" in
 	watchdog)        cmd_watchdog ;;
 	state)           cmd_state ;;
