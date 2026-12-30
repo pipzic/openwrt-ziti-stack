@@ -1,0 +1,15 @@
+--- a/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
++++ b/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+@@ -356,8 +356,11 @@
+     FILE *cmdpipe = NULL;
+     int n;
+ 
++    // "table all" lists the routes of every routing table, and only the first line is used.
++    // With several tables on a router it can belong to a table that must not carry the tunneler's
++    // own connections (a route into another tunnel device). The main table holds the real route.
+     n = snprintf(cmd, sizeof cmd,
+-        "ip -o route show match %s table all | "
++        "ip -o route show match %s table main | "
+         "awk '/dev %s/ { next; } { if (match($0, / metric ([^ ]+)/)) { metric = substr($0, RSTART, RLENGTH); } printf \"%%s %%s%%s\\n\", $2, $3, metric; }'",
+         addr, dev->name);
+     if (n > 0 && (size_t) n < sizeof cmd) {

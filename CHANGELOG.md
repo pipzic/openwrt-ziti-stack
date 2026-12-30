@@ -4,6 +4,38 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r35 - 2026-12-30
+
+This release fixes problems found in a full review of the code. There are no new features.
+
+### Fixed
+
+- **Two identities and blocking.** With **Block services on failure** on and two identities enabled, one identity that was not connected yet could make the router forget the service names of the other. Their traffic was then not blocked. The names are now forgotten only after every identity has connected.
+- **Two internet providers in one route.** If the router's default route has several gateways (multipath), a tunnel failure cut off the internet completely, and the tunnel could not come back. The bypass is now left out in this case, and the Status page says why.
+- **Stop stays stopped.** If you pressed Stop while a check was running, the watchdog could start the tunnel again.
+- **A crashed tunnel gets time to start.** After a crash the watchdog judged the new process before it was ready and turned on the bypass for no reason.
+- **Clock changes.** When the router's clock was set back, the watchdog could wait for hours before it checked the tunnel again.
+- **Full or read-only flash.** If a DNS change could not be saved, dnsmasq was restarted every 5 seconds. Now the watchdog tries once a minute and leaves dnsmasq alone.
+- **A tunnel that does not answer.** Turning an identity on or off, or removing it, no longer hangs the web page. The page shows an error after a few seconds, and a removed identity is really gone.
+- **Settings that were ignored without a word.** The settings page now refuses addresses with a netmask such as `10.0.0.0/255.255.255.0`, the prefix `/0` and ports outside 1 to 65535. The watchdog treats an interval or a timeout of 0 as not set, and ignores addresses with leading zeros such as `192.168.001.010`; one such address used to switch off all exceptions.
+- **Identities page.** If the list cannot be read, the page shows the error instead of "No identities enrolled".
+- A changed bypass priority applies to the blocking rules at the same time as to the other rules, not earlier.
+- Service names that are not valid host names can no longer break the dnsmasq configuration.
+- A firewall rule or redirect that happens to be called `ziti` is no longer taken for the Ziti zone.
+
+### Changed
+
+- **Routing tables have names.** `ip rule` now shows `ziti_bypass`, `ziti_direct` and `ziti_services` instead of 1890, 1891 and 1892. The firewall chains of the package carry a comment that says what they are for.
+- The tunneler looks for the way to its controllers and routers only in the main routing table. With several routing tables it could pick a route into another tunnel.
+- **Check for updates** needs write access, because it runs `apk update`. For a read-only user the button is disabled.
+- The build checks the exact commit of every source it downloads and stops if one differs. The README lists them under Trust model.
+- README: the limits of **Block services on failure** are described.
+
+### Tests
+
+- A new test installs the packages in an OpenWrt container, removes them and checks that nothing is left behind.
+- Every fix above has a test. CI also checks that the key hash in `install.sh` and in the README matches the published key.
+
 ## 1.22.1-r34 - 2026-12-30
 
 ### Fixed

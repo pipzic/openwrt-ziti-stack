@@ -14,6 +14,9 @@
 #                            exists exactly once (tlsuv src/http.c, tr_connect_cb).
 #   syslog-log-levels        the binary imports openlog and syslog and holds the writer's
 #                            format string.
+#   exclude-route-main-table the command that finds the route to the controller and the edge
+#                            routers (tun_exclude_rt) reads "table main", and the one with
+#                            "table all" is not in the binary.
 #   libuv-before-1.50        no uv_thread_setname in the binary (libuv 1.48 in OpenWrt
 #                            25.12 lacks it).
 #!NOTE: libuv is linked statically into this binary (no libuv in its NEEDED list), so
@@ -201,6 +204,15 @@ for sym in openlog syslog; do
 done
 grep -qF '%7s %s %.*s' "$WORK/strings" || fail "syslog-log-levels: the syslog writer's format string is missing"
 echo "ok: syslog-log-levels (imports openlog and syslog, writer format present)"
+
+# The command is one C string ("ip -o route show match %s table main | awk ..."), so the
+# part that the patch changes is looked for inside the strings.
+grep -qF 'ip -o route show match %s table main | ' "$WORK/strings" \
+	|| fail "exclude-route-main-table: the route lookup of tun_exclude_rt does not use 'table main'"
+if grep -qF 'ip -o route show match %s table all' "$WORK/strings"; then
+	fail "exclude-route-main-table: the binary still looks the route up in 'table all'"
+fi
+echo "ok: exclude-route-main-table (route lookup in table main only)"
 
 # A whole string only; a longer name that contains it does not match.
 if grep -qx 'uv_thread_setname' "$WORK/strings"; then

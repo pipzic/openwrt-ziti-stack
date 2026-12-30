@@ -2,19 +2,28 @@
 
   jsonfilter.py -i FILE -e EXPR [-e EXPR ...]
 
-EXPR: @ followed by .name, ["name"], [*] and [@.name=VALUE] steps, where VALUE is
-"text", true, false or a number. Prints one match per line (strings raw, booleans as
-true/false, objects as JSON) and exits 1 when nothing matched, like OpenWrt's tool.
+EXPR: @ followed by .name, ["name"], [*] and [@.name=VALUE] steps, where name may be a
+dotted path (Permissions.Dial) and VALUE is "text", true, false or a number. Prints one
+match per line (strings raw, booleans as true/false, objects as JSON) and exits 1 when
+nothing matched, like OpenWrt's tool.
 """
 import json
 import re
 import sys
 
-STEP = re.compile(r'''\.([A-Za-z0-9_]+)|\["([^"]*)"\]|\[(\*)\]|\[@\.([A-Za-z0-9_]+)=("[^"]*"|true|false|-?[0-9]+)\]''')
+STEP = re.compile(r'''\.([A-Za-z0-9_]+)|\["([^"]*)"\]|\[(\*)\]|\[@\.([A-Za-z0-9_.]+)=("[^"]*"|true|false|-?[0-9]+)\]''')
 
 
 def literal(text):
     return json.loads(text)
+
+
+def at_path(item, path):
+    for part in path.split('.'):
+        if not isinstance(item, dict) or part not in item:
+            return None, False
+        item = item[part]
+    return item, True
 
 
 def evaluate(doc, expr):
@@ -41,7 +50,10 @@ def evaluate(doc, expr):
             else:
                 items = v if isinstance(v, list) else list(v.values()) if isinstance(v, dict) else []
                 want = literal(m.group(5))
-                nxt.extend(i for i in items if isinstance(i, dict) and m.group(4) in i and i[m.group(4)] == want)
+                for i in items:
+                    got, found = at_path(i, m.group(4))
+                    if found and got == want:
+                        nxt.append(i)
         current = nxt
     return current
 

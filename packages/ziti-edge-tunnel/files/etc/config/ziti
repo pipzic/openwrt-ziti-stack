@@ -8,6 +8,7 @@ config ziti 'main'
 	# list source_zones 'lan'
 	# Watchdog: checks the tunnel and sends traffic around it while it is broken.
 	# option watchdog_enabled '1'
+	# watchdog_interval and the four timeouts must be 1 or more; 0 uses the default.
 	# option watchdog_interval '5'
 	# option watchdog_fails '3'
 	# option watchdog_recover '2'
@@ -44,7 +45,8 @@ config ziti 'main'
 	# option block_on_failure '0'
 	# Routing table and rule priority of the bypass. Exceptions use tables bypass_table + 1
 	# and + 2 and priorities bypass_priority - 6 to - 1; blocking rules use + 1 and + 2.
-	# Choose tables and priorities not used by other packages.
+	# Choose tables and priorities not used by other packages. The default tables 1890 to
+	# 1892 are shown as ziti_bypass, ziti_direct and ziti_services; other numbers show as numbers.
 	# A pending or saved allocation keeps its values until reboot or successful uninstall
 	# and reallocation.
 	# option bypass_table '1890'

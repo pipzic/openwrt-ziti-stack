@@ -22,11 +22,12 @@ docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$work:/out"
   _ "$release"
 docker import --platform linux/arm64 "$work"/openwrt-*-rootfs.tar.gz "$IMAGE" >/dev/null
 
-for test_case in install wrong-key tampered binary guard-unit; do
+for test_case in install wrong-key tampered binary guard-unit lifecycle; do
   printf '=== %s: %s\n' "$release" "$test_case"
-  # The binary case adds an nft rule in the container's own network namespace.
+  # The binary case adds an nft rule in the container's own network namespace, and the
+  # lifecycle case a routing rule and a route.
   caps=()
-  [ "$test_case" != binary ] || caps=(--cap-add NET_ADMIN)
+  case "$test_case" in binary|lifecycle) caps=(--cap-add NET_ADMIN) ;; esac
   docker run --rm --platform linux/arm64 "${caps[@]}" \
     --env "ZET_VERSION=$expect_version" \
     --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" --volume "$ROOT:/repo:ro" \

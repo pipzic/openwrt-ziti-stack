@@ -50,20 +50,23 @@ FORWARDING=ziti_fwd_
 log() { logger -t ziti-guard "$*"; }
 
 uci_get() { uci -q get "ziti.main.$1" 2>/dev/null; }
-# A decimal setting, or $2. Leading zeros are dropped: ash would read the number as octal.
+# A decimal setting, or $2; $3 is the lowest value that makes sense (0 if omitted), and a
+# lower one counts as unset. Leading zeros are dropped: ash would read the number as octal.
 cfg_num() {
 	local n
 	n=$(uci_get "$1")
 	case "$n" in ''|*[!0-9]*) echo "$2"; return ;; esac
 	n=$(echo "$n" | sed 's/^0*//')
 	[ "${#n}" -le 10 ] || { echo "$2"; return; }
-	echo "${n:-0}"
+	n=${n:-0}
+	[ "$n" -ge "${3:-0}" ] || n=$2
+	echo "$n"
 }
 cfg_list() { local v; v=$(uci -q get "ziti.main.$1" 2>/dev/null | tr ',' ' '); echo "${v:-$2}"; }
 cfg_enabled() { [ "$(uci_get watchdog_enabled)" != 0 ]; }
 cfg_block() { [ "$(uci_get block_on_failure)" = 1 ]; }
 cfg_wan_probes() { cfg_list watchdog_wan_probes "1.1.1.1 8.8.8.8 9.9.9.9 208.67.222.222"; }
-cfg_status_timeout() { cfg_num watchdog_status_timeout 4; }
+cfg_status_timeout() { cfg_num watchdog_status_timeout 4 1; }
 cfg_zones() { cfg_list source_zones "lan"; }
 
 tunnel_running() { pidof ziti-edge-tunnel >/dev/null 2>&1; }
@@ -111,7 +114,7 @@ resolve_v4() {
 	local tmp
 	is_ipv4 "$1" && { echo "$1"; return 0; }
 	tmp=$(mktemp) || return 1
-	bounded "$tmp" "$(cfg_num watchdog_dns_timeout 3)" nslookup -type=A "$1" "$2"
+	bounded "$tmp" "$(cfg_num watchdog_dns_timeout 3 1)" nslookup -type=A "$1" "$2"
 	sed -n '/^Name:/,$p' "$tmp" | awk '/^Address/ {print $NF}' \
 		| grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 	rm -f "$tmp"
@@ -138,7 +141,15 @@ dns_set_servers() {
 		for s in $rest; do echo "add_list dhcp.@dnsmasq[0].server='$s'"; done
 		echo "commit dhcp"
 	} | uci -q batch
+	# The status of the batch is not trusted: "delete" of an option that is not there fails.
+	# What counts is whether the committed list is now the wanted one.
+	if [ "$want" = 1 ]; then
+		[ "$(dns_servers | head -n 1)" = "$DNS_IP" ] || return 1
+	else
+		! dns_servers | grep -Fxq "$DNS_IP" || return 1
+	fi
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	return 0
 }
 
 dns_save_options() {
@@ -148,8 +159,10 @@ dns_save_options() {
 	echo "strictorder ${v:--}" > "$DNS_SAVED"
 }
 
+DNS_RETRY="/var/run/ziti-dns-retry"
+
 dns_sync() {
-	local want="$1" ok=1
+	local want="$1" ok=1 now last lastwant
 	[ "$(uci -q get dhcp.@dnsmasq[0].strictorder)" = 1 ] || ok=0
 	dns_save_options
 	if [ "$want" = 1 ]; then
@@ -157,9 +170,23 @@ dns_sync() {
 	else
 		dns_servers | grep -Fxq "$DNS_IP" && ok=0
 	fi
-	[ "$ok" = 1 ] && return 0
-	dns_set_servers "$want"
-	log "Ziti DNS $([ "$want" = 1 ] && echo added to || echo removed from) dnsmasq"
+	[ "$ok" = 1 ] && { rm -f "$DNS_RETRY"; return 0; }
+	# A change that does not stick (overlay full or read-only) is tried again once a minute,
+	# not on every check, and dnsmasq is not restarted for it. Uptime, not the clock. The
+	# stamp holds the wanted value: a change in the other direction is not held back.
+	now=$(cut -d. -f1 /proc/uptime)
+	last=$(cat "$DNS_RETRY" 2>/dev/null)
+	lastwant=${last#* }
+	last=${last%% *}
+	[ -z "$last" ] || [ "$lastwant" != "$want" ] || [ $((now - last)) -ge 60 ] || return 0
+	if dns_set_servers "$want"; then
+		rm -f "$DNS_RETRY"
+		log "Ziti DNS $([ "$want" = 1 ] && echo added to || echo removed from) dnsmasq"
+	else
+		echo "$now $want" > "$DNS_RETRY"
+		log "dnsmasq servers not changed: uci commit failed"
+	fi
+	return 0
 }
 
 dns_restore() {
@@ -201,7 +228,7 @@ fabric_names() {
 		host=$(url_host "$url")
 		case "$host" in ''|*:*|\[*) continue ;; esac
 		is_ipv4 "$host" || echo "$host"
-	done | sort -u
+	done | grep -E '^[A-Za-z0-9._-]+$' | sort -u
 }
 
 wan_dns() {
@@ -262,7 +289,7 @@ fabric_dns_sync() {
 	done > "$tmp"
 	if [ -s "$tmp" ]; then
 		if ! cmp -s "$tmp" "$file"; then
-			cp "$tmp" "$file"
+			cp "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 			/etc/init.d/dnsmasq restart >/dev/null 2>&1
 			log "updated DNS rules for controller and router names: $(wc -l < "$tmp")"
 		fi
@@ -283,12 +310,23 @@ fabric_dns_off() {
 
 # ---- service names ----
 # Kept on flash: blocking must still work after a reboot with a dead controller.
-# Only services this router dials: names it hosts are not intercepted here.
+# Only services this router dials: names it hosts are not intercepted here. A name that
+# is not a plain host name would break the dnsmasq line, so it is left out.
+# The names of the last check are kept in RAM; the cache on flash takes them in
+# (merge), and is cut down to them only by "replace", once every identity is
+# authenticated: an identity that is not yet has no services in the status.
+SERVICE_NAMES_NOW="/var/run/ziti-service-names"
 remember_service_names() {
 	local tmp
 	tmp=$(mktemp) || return 0
-	jsonfilter -i "$1" -e '@.Data.Identities[*].Services[@.Permissions.Dial=true].Addresses[@.IsHost=true].HostName' 2>/dev/null \
-		| sed 's/^\*\.//' | sort -u > "$tmp"
+	if [ "$1" = replace ]; then
+		[ -e "$SERVICE_NAMES_NOW" ] || { rm -f "$tmp"; return 0; }
+		cat "$SERVICE_NAMES_NOW" > "$tmp"
+	else
+		jsonfilter -i "$1" -e '@.Data.Identities[*].Services[@.Permissions.Dial=true].Addresses[@.IsHost=true].HostName' 2>/dev/null \
+			| sed 's/^\*\.//' | grep -E '^[A-Za-z0-9._-]+$' | sort -u > "$SERVICE_NAMES_NOW"
+		{ cat "$SERVICE_NAMES_NOW"; grep -E '^[A-Za-z0-9._-]+$' "$SERVICE_NAMES" 2>/dev/null; } | sort -u > "$tmp"
+	fi
 	if cmp -s "$tmp" "$SERVICE_NAMES"; then rm -f "$tmp"; else mv "$tmp" "$SERVICE_NAMES"; fi
 }
 
@@ -323,7 +361,7 @@ block_names() {
 		sed 's|.*|address=/&/|' "$SERVICE_NAMES" > "$tmp"
 	fi
 	if [ -s "$tmp" ]; then
-		cmp -s "$tmp" "$file" || { cp "$tmp" "$file"; /etc/init.d/dnsmasq restart >/dev/null 2>&1; }
+		cmp -s "$tmp" "$file" || { cp "$tmp" "$file" || { rm -f "$tmp"; return 1; }; /etc/init.d/dnsmasq restart >/dev/null 2>&1; }
 	elif [ -e "$file" ]; then
 		rm -f "$file"
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
@@ -358,6 +396,13 @@ bypass_probe() { ip -N "$1" rule show 2>/dev/null | grep -Eq "^$RULE_PRIORITY:.*
 # The table ends in the terminal route, so a lookup there never continues to main.
 bypass_ready() { ip "$1" route show table "$TABLE" 2>/dev/null | grep -q '^unreachable default'; }
 bypass_active() { bypass_load; bypass_rule -4 || bypass_rule -6; }
+# True when main has a default route that the copy lacks, as with a multipath or
+# nexthop-object route. A rule for such a table would reject all traffic, the router's own
+# included, and the tunnel could not come back.
+bypass_gap() {
+	ip -o "$1" route show table main default 2>/dev/null | grep -v -e ' dev ziti0' -e linkdown | grep -q '^default ' \
+		&& ! ip "$1" route show table "$TABLE" 2>/dev/null | grep -q '^default '
+}
 
 # Removes our terminal route from table $1 in each family where it is all the table holds.
 # ip -6 route flush leaves reject routes behind, so the route is deleted by name.
@@ -428,8 +473,16 @@ bypass_on() {
 	# would otherwise refuse them, and the tunnel could never be seen to recover. Each
 	# family and each rule is checked on its own, so a missing one is repaired. A table
 	# without its terminal route gets no rule, or traffic could go on into the tunnel.
+	# A table without the default of main gets none either: see bypass_gap.
 	for fam in -4 -6; do
 		bypass_ready "$fam" || { ok=0; continue; }
+		if bypass_gap "$fam"; then
+			# A rule from before main got such a default would reject everything.
+			ip "$fam" rule del priority "$RULE_PRIORITY" oif ziti0 lookup main 2>/dev/null
+			ip "$fam" rule del priority "$RULE_PRIORITY" lookup "$TABLE" 2>/dev/null
+			warn "bypass_no_default $fam" "main has a default route that cannot be copied to table $TABLE ($fam): no bypass for it"
+			continue
+		fi
 		if ! bypass_probe "$fam"; then
 			# The probe rule must come first at this priority.
 			ip "$fam" rule del priority "$RULE_PRIORITY" lookup "$TABLE" 2>/dev/null
@@ -438,14 +491,18 @@ bypass_on() {
 		bypass_rule "$fam" || ip "$fam" rule add priority "$RULE_PRIORITY" lookup "$TABLE" 2>/dev/null || ok=0
 	done
 	[ "$ok" = 1 ] || log "bypass not complete; trying again"
-	[ "$started" = 1 ] && log "bypass on: $1"
+	[ "$started" = 1 ] && bypass_active && log "bypass on: $1"
 	block_names "$block"
 }
 
-# Both families have both bypass rules.
+# Both families have both bypass rules; one that bypass_on leaves out on purpose counts as done.
 bypass_complete() {
+	local fam
 	bypass_load
-	bypass_rule -4 && bypass_probe -4 && bypass_rule -6 && bypass_probe -6
+	for fam in -4 -6; do
+		bypass_ready "$fam" && bypass_gap "$fam" && continue
+		bypass_rule "$fam" && bypass_probe "$fam" || return 1
+	done
 }
 
 bypass_off() {
@@ -479,9 +536,11 @@ bypass_off() {
 # tunnel can also qualify. Locally generated traffic is not matched. The rules follow
 # the bypass priority, so bypass takes over once the watchdog enables it.
 block_rules_want() {
-	local prio dev fam p len
+	local prio dev fam p len TABLE RULE_PRIORITY
 	cfg_enabled && cfg_block && tunnel_wanted && [ -s "$SERVICE_PREFIXES" ] || return 0
-	if alloc_load; then prio=$A_PRIO; else prio=$(cfg_num bypass_priority 100); fi
+	# The priority the bypass uses, a pending allocation included.
+	bypass_load
+	prio=$RULE_PRIORITY
 	for dev in $(source_devices); do
 		{ cat "$SERVICE_PREFIXES"; echo "-4 $DNS_NET"; } | while read -r fam p; do
 			case "$p" in
@@ -936,11 +995,13 @@ replies_text() {
 	local m="$1" set="$2"
 	cat <<-EOF
 	chain ziti_replies_in {
+		comment "ziti-edge-tunnel package: mark connections from WAN so their replies use the tunnel exceptions table"
 		type filter hook prerouting priority mangle + 1; policy accept;
 		ct state new iifname { $set } ct mark set ct mark | $m
 		ct direction reply ct mark & $m == $m meta mark set meta mark | $m
 	}
 	chain ziti_replies_out {
+		comment "ziti-edge-tunnel package: route replies of marked connections from WAN, sent by this router, through the same table"
 		type route hook output priority mangle + 1; policy accept;
 		ct direction reply ct mark & $m == $m meta mark set meta mark | $m
 	}
@@ -1204,7 +1265,7 @@ cmd_fabric_scan() {
 			for s in $(awk -v h="$host" '$1 == "S" && $2 == h { print $3 }' "$snap"); do
 				left=$((FABRIC_BUDGET - $(date +%s) + start))
 				[ "$left" -gt 0 ] || break
-				t=$(cfg_num watchdog_dns_timeout 3)
+				t=$(cfg_num watchdog_dns_timeout 3 1)
 				[ "$t" -le "$left" ] || t=$left
 				r=$(fabric_query "$host" "$s" "$t")
 				case "$r" in
@@ -1323,7 +1384,11 @@ valid_source() {
 	case "$1" in */*) len=${1#*/} ;; esac
 	case "$len" in ''|*[!0-9]*) return 1 ;; esac
 	[ "$len" -ge 1 ] && [ "$len" -le 32 ] && is_ipv4 "$a" || return 1
-	for o in $(echo "$a" | tr '.' ' '); do [ "$o" -le 255 ] || return 1; done
+	# A leading zero would be read as octal by some tools.
+	for o in $(echo "$a" | tr '.' ' '); do
+		case "$o" in 0?*) return 1 ;; esac
+		[ "$o" -le 255 ] || return 1
+	done
 	# Not inside or around the service-name range.
 	o=$(echo "$a" | awk -F. '{ print ((($1 * 256 + $2) * 256 + $3) * 256 + $4) }')
 	awk -v x="$o" -v l="$len" 'BEGIN { s = 3323068416; d = 2 ^ (32 - (l < 16 ? l : 16)); exit !(int(x / d) == int(s / d)) }' && return 1
@@ -1459,7 +1524,7 @@ exceptions_clear() {
 resolver_answers() {
 	local tmp rc
 	tmp=$(mktemp) || return 1
-	bounded "$tmp" "$(cfg_num watchdog_dns_timeout 3)" nslookup ziti-probe.invalid "$DNS_IP"
+	bounded "$tmp" "$(cfg_num watchdog_dns_timeout 3 1)" nslookup ziti-probe.invalid "$DNS_IP"
 	grep -qE "can't find|^Name:|^Address" "$tmp"
 	rc=$?
 	rm -f "$tmp"
@@ -1575,7 +1640,7 @@ route_kind() {
 # The first successful connection ends the check and stops the remaining attempts.
 probe_all() {
 	local limit fifo before after host port ip r list="" skipped=0 pids="" n=0 result=failed
-	limit=$(cfg_num watchdog_timeout 12)
+	limit=$(cfg_num watchdog_timeout 12 1)
 	while read -r host port; do
 		ip=$(resolve_v4 "$host" "$DNS_IP" | head -n 1)
 		[ -n "$ip" ] || continue
@@ -1687,7 +1752,7 @@ wan_up() {
 	local dev p limit
 	dev=$(ip route show table main default | awk '{for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')
 	[ -n "$dev" ] || return 1
-	limit=$(cfg_num watchdog_wan_timeout 3)
+	limit=$(cfg_num watchdog_wan_timeout 3 1)
 	for p in $(cfg_wan_probes); do
 		curl -s -k -m "$limit" --interface "$dev" -o /dev/null "https://$p/" 2>/dev/null && return 0
 	done
@@ -1695,10 +1760,12 @@ wan_up() {
 }
 
 in_grace() {
-	local started now
+	local started now d
 	started=$(cat "$START_MARK" 2>/dev/null) || return 1
 	now=$(date +%s)
-	[ $((now - ${started:-0})) -lt "$(cfg_num watchdog_grace 15)" ]
+	d=$((now - ${started:-0}))
+	# A clock set back since the start makes d negative: the grace has ended.
+	[ "$d" -ge 0 ] && [ "$d" -lt "$(cfg_num watchdog_grace 15)" ]
 }
 
 # ---- watchdog ----
@@ -1726,6 +1793,8 @@ restart_due() {
 }
 
 restart_tunnel() {
+	# Stop may have come while the check was running: the init script would undo it.
+	[ -e "$STOP_MARK" ] && return 0
 	log "restarting the tunnel: $1"
 	"$INIT" restart >/dev/null 2>&1
 }
@@ -1760,7 +1829,7 @@ sync_key() {
 }
 
 cmd_watchdog() {
-	local interval fails recover health bad=0 good=0 key now synced="" synced_at=0
+	local interval fails recover health bad=0 good=0 key now synced="" synced_at=0 down=0
 	log "watchdog started"
 	bypass_active && log "bypass already enabled; waiting for tunnel recovery"
 	# A stop request asks the loop to exit between steps; procd may force termination
@@ -1768,7 +1837,7 @@ cmd_watchdog() {
 	STOP=0
 	trap 'STOP=1' TERM INT
 	while [ "$STOP" = 0 ]; do
-		interval=$(cfg_num watchdog_interval 5)
+		interval=$(cfg_num watchdog_interval 5 1)
 		fails=$(cfg_num watchdog_fails 3)
 		recover=$(cfg_num watchdog_recover 2)
 		# The health check runs on every pass, the sync less often. The key is read before
@@ -1782,10 +1851,17 @@ cmd_watchdog() {
 		fi
 		[ "$STOP" = 0 ] || break
 
+		# A respawned tunneler is loading again: the grace period starts when it reappears.
+		# procd does not run start_service for it, which would write the mark.
+		if [ "$down" = 1 ] && tunnel_running; then
+			down=0
+			date +%s > "$START_MARK"
+		fi
 		# The state is written before the changes: a dnsmasq restart takes a few seconds.
 		if ! tunnel_running; then
+			down=0
 			if [ -z "$(list_identities)" ]; then set_state no-identities
-			elif tunnel_wanted; then set_state crashed
+			elif tunnel_wanted; then set_state crashed; down=1
 			else set_state stopped; fi
 			# The tun device and its routes are gone with the process, and traffic to services
 			# would go directly until procd starts it again. Blocking holds it back meanwhile.
@@ -1816,7 +1892,7 @@ cmd_watchdog() {
 				if [ "$good" -ge "$recover" ]; then
 					# Healthy checks and authentication allow pruning from main; they do not
 					# prove that every service route was installed.
-					[ -e "$AUTH_ALL" ] && remember_service_prefixes replace
+					[ -e "$AUTH_ALL" ] && { remember_service_names replace; remember_service_prefixes replace; }
 					set_state healthy
 					bypass_off
 					resolver_answers && dns_sync 1 || dns_sync 0
@@ -1940,20 +2016,25 @@ cmd_identity_set() {
 	f="$IDENT_DIR/$1.json"
 	[ -e "$f" ] || return 2
 	[ "$2" = 1 ] && on=t
-	"$ZET" on_off_identity -i "$f" -o "$on" >/dev/null 2>&1
+	bounded /dev/null "$(cfg_status_timeout)" "$ZET" on_off_identity -i "$f" -o "$on"
 }
 
 cmd_identity_remove() {
-	local f
+	local f rc=0
 	valid_id "$1" || return 2
 	f="$IDENT_DIR/$1.json"
 	[ -e "$f" ] || return 2
-	tunnel_running && "$ZET" delete -i "$f" >/dev/null 2>&1
+	tunnel_running && { bounded /dev/null "$(cfg_status_timeout)" "$ZET" delete -i "$f" || rc=$?; }
 	rm -f "$f" "$f.bak"
+	# The file is gone for good, but a tunneler that hung and was killed may have kept the
+	# identity, and runs it until a restart. A plain failure (an identity it never loaded)
+	# needs none.
+	[ "$rc" -le 128 ] || "$INIT" restart >/dev/null 2>&1
+	return 0
 }
 
 # ---- install ----
-zone_exists() { uci -q show firewall | grep -q "\.name='ziti'"; }
+zone_exists() { zone_names | grep -qx ziti; }
 
 own_forwardings() { uci -q show firewall | sed -n "s/^firewall\.\(${FORWARDING}[A-Za-z0-9_]*\)=forwarding\$/\1/p"; }
 
@@ -1977,7 +2058,7 @@ firewall_sync() {
 		case "$z" in *[!A-Za-z0-9_]*) continue ;; esac
 		s="$FORWARDING$z"
 		uci -q get "firewall.$s" >/dev/null && continue
-		uci -q show firewall | grep -q "\.name='$z'\$" || continue
+		zone_names | grep -qx "$z" || continue
 		forwarding_exists "$z" && continue
 		batch="${batch}set firewall.$s=forwarding
 set firewall.$s.src='$z'
@@ -2058,7 +2139,7 @@ cmd_uninstall() {
 		echo "commit firewall"
 	} | uci -q batch
 	/etc/init.d/firewall reload >/dev/null 2>&1
-	rm -f "$SERVICE_NAMES" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" /etc/ziti/.fw4-replies.*
+	rm -f "$SERVICE_NAMES" "$SERVICE_NAMES_NOW" "$DNS_RETRY" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" /etc/ziti/.fw4-replies.*
 }
 
 # For a look at what the watchdog would check. A status file stands in for the live tunnel.

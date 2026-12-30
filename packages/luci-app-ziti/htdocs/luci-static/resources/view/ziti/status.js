@@ -68,6 +68,7 @@ function warningText(w) {
 	case 'priority_taken':   return _('The watchdog could not enable tunnel exceptions: routing rule priority %s was already in use.').format(a[1]);
 	case 'several_wan':      return _('The watchdog found default routes on more than one device. Replies to connections from WAN may leave through a different WAN.');
 	case 'bypass_taken':     return _('The watchdog could not enable bypass: routing table %s or rule priority %s was already in use.').format(a[1], a[2]);
+	case 'bypass_no_default': return _('The watchdog could not enable bypass for IPv%s: the main routing table has a default route that cannot be copied.').format(a[1] == '-6' ? 6 : 4);
 	case 'nft_rejected':     return _('The generated firewall rules for replies to WAN connections were rejected by nft.');
 	default:                 return w;
 	}

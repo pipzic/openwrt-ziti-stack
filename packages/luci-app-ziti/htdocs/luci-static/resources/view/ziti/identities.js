@@ -113,7 +113,7 @@ return view.extend({
 	handleReset:     null,
 
 	load: function () {
-		return callList().catch(function () { return { identities: [] }; });
+		return callList().catch(function (err) { return { identities: [], error: err }; });
 	},
 
 	render: function (data) {
@@ -129,7 +129,11 @@ return view.extend({
 			])
 		];
 
-		if (!ids.length) {
+		if (data && data.error) {
+			rows.push(E('tr', { 'class': 'tr placeholder' }, [
+				E('td', { 'class': 'td', 'colspan': 5 }, _('Cannot read identities: %s').format(data.error.message || data.error))
+			]));
+		} else if (!ids.length) {
 			rows.push(E('tr', { 'class': 'tr placeholder' }, [
 				E('td', { 'class': 'td', 'colspan': 5 }, _('No identities enrolled.'))
 			]));

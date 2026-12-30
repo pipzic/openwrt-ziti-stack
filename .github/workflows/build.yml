@@ -36,11 +36,19 @@ jobs:
         run: |
           shellcheck -s dash -S warning packages/ziti-edge-tunnel/files/usr/libexec/ziti-boot-guard \
             tests/guard.sh tests/bin/jsonfilter scripts/test-binary.sh scripts/test-in-rootfs.sh \
-            tests/releases.sh scripts/detect-releases.sh scripts/add-releases.sh
+            tests/releases.sh scripts/detect-releases.sh scripts/add-releases.sh scripts/check-deps.sh
           sh tests/guard.sh
           dash tests/guard.sh
           sh tests/releases.sh
           dash tests/releases.sh
+      # The key's hash that install.sh and the README snippet check the download against must be
+      # the hash of the key in keys/; a drift breaks the install, or the README, unnoticed.
+      - name: Check the pinned key hash
+        run: |
+          hash="$(sha256sum keys/openwrt-ziti-stack.pem | cut -d ' ' -f 1)"
+          for file in install.sh README.md; do
+            grep -Fq "$hash" "$file" || { echo "$file does not hold the SHA-256 of keys/openwrt-ziti-stack.pem ($hash)" >&2; exit 1; }
+          done
       - id: read
         env:
           NEW_RELEASES: ${{ inputs.new_releases }}

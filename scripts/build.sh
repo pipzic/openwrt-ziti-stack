@@ -120,6 +120,9 @@ cp -R "$ROOT/packages" "$FEED_DIR"
 set_makefile_value "$FEED_DIR/ziti-edge-tunnel/Makefile" PKG_VERSION "$ZET_VERSION"
 set_makefile_value "$FEED_DIR/ziti-edge-tunnel/Makefile" PKG_HASH "$ZET_SHA256"
 set_makefile_value "$FEED_DIR/ziti-edge-tunnel/Makefile" PKG_RELEASE "$PACKAGE_RELEASE"
+for pin in ZET_PIN_SUBCOMMAND ZET_PIN_TLSUV ZET_PIN_ZITI_SDK ZET_PIN_LWIP ZET_PIN_LWIP_CONTRIB; do
+  set_makefile_value "$FEED_DIR/ziti-edge-tunnel/Makefile" "$pin" "${!pin}"
+done
 set_makefile_value "$FEED_DIR/luci-app-ziti/Makefile" PKG_RELEASE "$PACKAGE_RELEASE"
 
 # Feed names accept only [A-Za-z0-9_].

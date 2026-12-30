@@ -15,6 +15,13 @@ PKG_SOURCE_URL:=https://codeload.github.com/openziti/ziti-tunnel-sdk-c/tar.gz/re
 PKG_SOURCE_SUBDIR:=ziti-tunnel-sdk-c-$(PKG_VERSION)
 # sha256 of the codeload source tarball at refs/tags/v$(PKG_VERSION).
 PKG_HASH:=9f780b7d46da7467941f800966a39a634b65b02bc36bfb953ffd3784ca6659ff
+# Commits of the sources that the upstream configure step fetches (see versions.env, which
+# scripts/build.sh copies here); Build/Configure stops on any other commit.
+ZET_PIN_SUBCOMMAND:=
+ZET_PIN_TLSUV:=
+ZET_PIN_ZITI_SDK:=
+ZET_PIN_LWIP:=
+ZET_PIN_LWIP_CONTRIB:=
 
 PKG_MAINTAINER:=OpenZiti contributors <developers@openziti.org>
 PKG_LICENSE:=Apache-2.0
@@ -110,6 +117,10 @@ TARGET_CFLAGS += \
 # (TCP_KEEPIDLE, TCP_KEEPINTVL), so a request whose answer never arrives fails as
 # well; upstream sets the first delay only through TCP_KEEPALIVE, which musl lacks,
 # and OpenWrt's default is 120s.
+# The tun patch makes the tunneler look up the route to its own controller and edge routers
+# in the main routing table only. With "table all" the first line can come from another
+# table (reproduced: a route into another tunnel device), and the exclusion route then
+# pointed there.
 # A configure run that failed leaves its patches applied; a retry accepts a patch
 # only if all of it is already there, and otherwise applies it. The check uses
 # --force: --batch would take an unapplied patch for a reversed one and pass.
@@ -143,7 +154,17 @@ define Build/Configure
 		$(PKG_BUILD_DIR)/lib/ziti-tunnel-cbs/ziti_tunnel_ctrl.c
 	grep -Fqx '            ZITI_LOG(DEBUG, "found record[%s] for query[%d:%s]", a->data,' \
 		$(PKG_BUILD_DIR)/lib/ziti-tunnel-cbs/ziti_dns.c
+	$(call ziti_apply_patch,$(PKG_BUILD_DIR),/opt/openwrt-ziti-stack/patches/ziti-tunnel-sdk-c/exclude-route-main-table.patch)
+	grep -Fqx '        "ip -o route show match %s table main | "' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	! grep -Fq 'show match %s table all' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
 	$(call Build/Configure/Default)
+	# The upstream configure step has fetched its dependencies; before anything of them is
+	# patched or built, each must be at its pinned commit and no other may exist.
+	sh /opt/openwrt-ziti-stack/scripts/check-deps.sh $(PKG_BUILD_DIR)/_deps \
+		subcommand=$(ZET_PIN_SUBCOMMAND) tlsuv=$(ZET_PIN_TLSUV) ziti-sdk-c=$(ZET_PIN_ZITI_SDK) \
+		lwip=$(ZET_PIN_LWIP) lwip-contrib=$(ZET_PIN_LWIP_CONTRIB)
 	$(call ziti_apply_patch,$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src,/opt/openwrt-ziti-stack/patches/ziti-sdk-c/closed-connection-debug.patch)
 	grep -Fqx '        CONN_LOG(DEBUG, "inbound data on closed connection");' \
 		$(PKG_BUILD_DIR)/_deps/ziti-sdk-c-src/library/connect.c
@@ -199,6 +220,9 @@ define Package/ziti-edge-tunnel/install
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/ziti $(1)/etc/config/ziti
+
+	$(INSTALL_DIR) $(1)/etc/iproute2/rt_tables.d
+	$(INSTALL_DATA) ./files/etc/iproute2/rt_tables.d/ziti-edge-tunnel.conf $(1)/etc/iproute2/rt_tables.d/ziti-edge-tunnel.conf
 
 	$(INSTALL_DIR) $(1)/etc/ziti
 	$(INSTALL_DIR) $(1)/etc/ziti/identities

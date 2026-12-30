@@ -145,7 +145,8 @@ return view.extend({
 				var f = section.option(form.DynamicList, name, ' ');
 				f.placeholder = '192.0.2.10:443';
 				f.validate = function (section_id, value) {
-					if (value == '' || /^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(value))
+					var m = /^[A-Za-z0-9.-]+(?::(\d{1,5}))?$/.exec(value);
+					if (value == '' || (m && (m[1] == null || (+m[1] >= 1 && +m[1] <= 65535))))
 						return true;
 					return _('Enter an address or name, with a port if needed');
 				};
@@ -161,14 +162,26 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
-		o = xs.option(form.DynamicList, 'direct_sources', _('Bypass the tunnel completely'),
+		// The guard accepts only A.B.C.D or A.B.C.D/1-32; LuCI ip4addr also allows a netmask and /0.
+		function source(section, name, title, descr) {
+			var f = section.option(form.DynamicList, name, title, descr);
+			f.validate = function (section_id, value) {
+				if (value == '')
+					return true;
+				var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(value);
+				if (m && m.slice(1, 5).every(function (n) { return +n <= 255; }) && (m[5] == null || (+m[5] >= 1 && +m[5] <= 32)))
+					return true;
+				return _('Enter an IPv4 address or a subnet like 192.0.2.0/24');
+			};
+			return f;
+		}
+
+		o = source(xs, 'direct_sources', _('Bypass the tunnel completely'),
 			_('These addresses or subnets use neither the internet exit nor services through the tunnel.'));
-		o.datatype = 'ip4addr';
 		o.placeholder = '192.168.1.10';
 
-		o = xs.option(form.DynamicList, 'services_sources', _('Tunnel only for services'),
+		o = source(xs, 'services_sources', _('Tunnel only for services'),
 			_('These addresses or subnets reach services through the tunnel, while their internet traffic goes directly.'));
-		o.datatype = 'ip4addr';
 		o.placeholder = '192.168.1.0/24';
 
 		function mark(section, name) {
@@ -229,6 +242,7 @@ return view.extend({
 			g[1].forEach(function (a) { override(as, a[0], a[1], a[2], a[3]); });
 		});
 
+		var readonly = (L.hasViewPermission() === false);
 		var results = E('div', {},
 			[ E('em', {}, _('Click "Check for updates" to query the signed feed.')) ]);
 
@@ -297,8 +311,11 @@ return view.extend({
 					E('h3', {}, _('Updates')),
 					E('p', { 'class': 'cbi-section-descr' },
 						_('Updates are offered only from the project feed on GitHub. apk verifies repository signatures against the installed keys before installation.')),
-					E('button', { 'class': 'btn cbi-button cbi-button-action',
+					// Checking runs a root job, so it needs write access; a read-only user is told why.
+					E('button', { 'class': 'btn cbi-button cbi-button-action', 'disabled': readonly,
 						'click': ui.createHandlerFn(this, doCheck) }, _('Check for updates')),
+					readonly ? E('div', { 'class': 'cbi-value-description' },
+						_('Checking for updates requires write access.')) : [],
 					results
 				])
 			]);

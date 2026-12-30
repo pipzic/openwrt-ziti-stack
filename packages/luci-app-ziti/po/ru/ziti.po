@@ -469,6 +469,9 @@ msgstr "Watchdog не смог включить исключения из тун
 msgid "The generated firewall rules for replies to WAN connections were rejected by nft."
 msgstr "nft отклонил созданные правила firewall для ответов на соединения с WAN."
 
+msgid "The watchdog could not enable bypass for IPv%s: the main routing table has a default route that cannot be copied."
+msgstr "Watchdog не смог включить обход для IPv%s: в основной таблице маршрутизации есть маршрут по умолчанию, который нельзя скопировать."
+
 msgid "The router reaches these controllers and routers around the tunnel."
 msgstr "Роутер обращается к этим контроллерам и роутерам мимо туннеля."
 
@@ -498,3 +501,12 @@ msgstr "Узлы Ziti вне зон источника"
 
 msgid "The watchdog could not enable bypass: routing table %s or rule priority %s was already in use."
 msgstr "Watchdog не смог включить обход туннеля: таблица маршрутизации %s или приоритет правила %s уже были заняты."
+
+msgid "Cannot read identities: %s"
+msgstr "Не удалось прочитать список identity: %s"
+
+msgid "Checking for updates requires write access."
+msgstr "Для проверки обновлений нужен доступ на запись."
+
+msgid "Enter an IPv4 address or a subnet like 192.0.2.0/24"
+msgstr "Введите адрес IPv4 или подсеть вида 192.0.2.0/24"
