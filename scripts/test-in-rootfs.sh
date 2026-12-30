@@ -31,6 +31,18 @@ trust_feed() {
 	cp /feed/openwrt-ziti-stack.pem /etc/apk/keys/
 }
 
+# The OpenWrt download server drops a transfer now and then. Every try goes on with what
+# is still missing.
+retry() {
+	local n=0
+	until "$@"; do
+		n=$((n + 1))
+		[ "$n" -lt 6 ] || return 1
+		echo "failed, trying again ($n): $*"
+		sleep 5
+	done
+}
+
 expect_equal() {
 	[ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"
 }
@@ -56,7 +68,7 @@ case_install() {
 	trust_feed
 	use_feed "$FEED"
 	apk update
-	apk add --no-scripts ziti-edge-tunnel luci-app-ziti
+	retry apk add --no-scripts ziti-edge-tunnel luci-app-ziti
 
 	ziti-edge-tunnel version
 	curl --version >/dev/null || fail "curl is missing"
@@ -122,7 +134,7 @@ case_binary() {
 	use_feed "$FEED"
 	apk update
 	# ucode-mod-socket (official feed) plays a controller that never answers.
-	apk add --no-scripts ziti-edge-tunnel ucode-mod-socket
+	retry apk add --no-scripts ziti-edge-tunnel ucode-mod-socket
 	set -- "$FEED"/ziti-edge-tunnel-*.apk
 	[ -f "$1" ] || fail "no ziti-edge-tunnel package in $FEED"
 	/bin/sh /test/test-binary.sh --runtime --expect-version "${ZET_VERSION:?ZET_VERSION is not set}" "$1"
@@ -173,6 +185,11 @@ case_lifecycle() {
 	ip -6 rule show > /tmp/lifecycle/rules6.before
 	ip -4 rule show | grep -q 'lookup 189[0-2]' && fail "the image already uses table 1890 to 1892"
 
+	# Download first, install then: a transfer that breaks during the installation would leave
+	# a dependency out while the scripts already run.
+	mkdir -p /var/cache/apk
+	ln -sfn /var/cache/apk /etc/apk/cache
+	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti
 	apk add ziti-edge-tunnel luci-app-ziti
 	apk info -e ziti-edge-tunnel luci-app-ziti >/dev/null || fail "the packages are not installed"
 
