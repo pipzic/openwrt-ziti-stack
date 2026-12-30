@@ -121,7 +121,8 @@ case_binary() {
 	trust_feed
 	use_feed "$FEED"
 	apk update
-	apk add --no-scripts ziti-edge-tunnel
+	# ucode-mod-socket (official feed) plays a controller that never answers.
+	apk add --no-scripts ziti-edge-tunnel ucode-mod-socket
 	set -- "$FEED"/ziti-edge-tunnel-*.apk
 	[ -f "$1" ] || fail "no ziti-edge-tunnel package in $FEED"
 	/bin/sh /test/test-binary.sh --runtime --expect-version "${ZET_VERSION:?ZET_VERSION is not set}" "$1"

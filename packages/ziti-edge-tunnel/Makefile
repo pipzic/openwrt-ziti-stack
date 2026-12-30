@@ -106,6 +106,10 @@ TARGET_CFLAGS += \
 # The tlsuv patch sets TCP_USER_TIMEOUT (15s) on controller API connections: a path
 # that silently drops packets mid-connection otherwise holds a request until the
 # kernel gives up (~16 min), and the SDK only fails over on a transport error.
+# It also starts keepalive probes after 10s of quiet and repeats them every second
+# (TCP_KEEPIDLE, TCP_KEEPINTVL), so a request whose answer never arrives fails as
+# well; upstream sets the first delay only through TCP_KEEPALIVE, which musl lacks,
+# and OpenWrt's default is 120s.
 # A configure run that failed leaves its patches applied; a retry accepts a patch
 # only if all of it is already there, and otherwise applies it. The check uses
 # --force: --batch would take an unapplied patch for a reversed one and pass.
@@ -166,6 +170,18 @@ define Build/Configure
 	grep -Fqx '        unsigned int user_timeout_ms = 15000;' \
 		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
 	grep -Fqx '        setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, (const void *) &user_timeout_ms, sizeof(user_timeout_ms));' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL)' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '        int keepalive_idle_s = 10;' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '        int keepalive_intvl_s = 1;' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '        setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, (const void *) &keepalive_on, sizeof(keepalive_on));' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '        setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, (const void *) &keepalive_idle_s, sizeof(keepalive_idle_s));' \
+		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
+	grep -Fqx '        setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, (const void *) &keepalive_intvl_s, sizeof(keepalive_intvl_s));' \
 		$(PKG_BUILD_DIR)/_deps/tlsuv-src/src/http.c
 endef
 

@@ -4,6 +4,13 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r34 - 2026-12-30
+
+### Fixed
+
+- A controller request whose answer is lost on the way back now fails in about 15 seconds instead of about 2 minutes. The request reached the controller, so `TCP_USER_TIMEOUT` did not apply, and the keepalive probes that should catch such a connection started only after OpenWrt's default of 120 seconds: upstream sets its 10-second delay through `TCP_KEEPALIVE`, an option Linux does not have. Controller connections now start probes after 10 seconds without any packet and repeat them every second (`TCP_KEEPIDLE`, `TCP_KEEPINTVL`), and a connection whose probes go unanswered fails, so the tunneler moves on to another controller sooner. On a path that loses the answers to one controller, the tunneler used to wait about 2.5 minutes per request before it switched to the other one.
+- The binary test also checks this at run time: a connection to a controller that never answers has its keepalive timer due in at most 10 seconds, and when a firewall rule drops the controller's packets, the unanswered probes follow each other within a second. The test container gets `NET_ADMIN` for that rule and installs `ucode-mod-socket` for the silent controller.
+
 ## 1.22.1-r33 - 2026-12-28
 
 ### Changed

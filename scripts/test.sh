@@ -24,7 +24,10 @@ docker import --platform linux/arm64 "$work"/openwrt-*-rootfs.tar.gz "$IMAGE" >/
 
 for test_case in install wrong-key tampered binary guard-unit; do
   printf '=== %s: %s\n' "$release" "$test_case"
-  docker run --rm --platform linux/arm64 \
+  # The binary case adds an nft rule in the container's own network namespace.
+  caps=()
+  [ "$test_case" != binary ] || caps=(--cap-add NET_ADMIN)
+  docker run --rm --platform linux/arm64 "${caps[@]}" \
     --env "ZET_VERSION=$expect_version" \
     --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" --volume "$ROOT:/repo:ro" \
     "$IMAGE" /bin/sh /test/test-in-rootfs.sh "$test_case" "$release"

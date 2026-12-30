@@ -32,6 +32,18 @@
 #                            line's syslog priority matches its level word.
 #   log demotions            at -v 3 `ziti-edge-tunnel dump` does not log "ziti dump
 #                            started/finished"; at -v 4 it logs each once, at DEBUG.
+#   controller-keepalive-idle  the tunneler connects to a controller that never answers (a
+#                            ucode socket listens on 127.0.0.1 and never accepts: the kernel
+#                            completes the connection and acknowledges the TLS hello, nothing
+#                            replies; test-in-rootfs.sh installs ucode-mod-socket). In
+#                            /proc/net/tcp that connection carries the keepalive timer
+#                            (tr 02), due in at most 10 s. Without the patch it is due after
+#                            the system default
+#                            (7200 s in a container, 120 s on an OpenWrt router). Then an nft
+#                            rule drops every packet from that port, and the connection's
+#                            count of unanswered probes must reach 2 before it closes: probes
+#                            follow each other within a second, not after the system's 75 s.
+#                            The container needs NET_ADMIN for the rule (scripts/test.sh).
 #
 #!NOTE: Not covered at runtime, covered by the build-time guards in
 # packages/ziti-edge-tunnel/Makefile (one strict `grep -Fqx` per patched line, so the
@@ -51,6 +63,10 @@
 #   bl / blr           = 0x94000000..0x97ffffff / 0xd63f0000 | (n << 5)
 # A site is a movz 15000 with both other movz within 16 instructions of it (either side,
 # any order), and a call within 6 instructions after the last of the three.
+#!NOTE: the keepalive calls of the same patch are not scanned: the compiler builds their
+# arguments from registers it already holds (TCP_KEEPIDLE 4 is copied from the length 4,
+# the value 10 is stored with another one in a single stp), so no fixed pattern fits. They
+# are covered by the build guards and by the runtime check below.
 #!NOTE: if this check fails after a toolchain or ZET bump, the compiler most likely changed
 # the generated code (order, inlining, LTO); it does not mean the patch is missing. Look at
 # the disassembly around setsockopt before touching the Makefile guards.
@@ -78,9 +94,12 @@ SUBJECT="$1"
 WORK=$(mktemp -d) || fail "no temporary directory"
 UBUS_PID=
 LOGD_PID=
+LISTENER_PID=
 cleanup() {
 	# shellcheck disable=SC2046
 	[ -z "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || kill $(pidof ziti-edge-tunnel) 2>/dev/null || true
+	[ -z "$LISTENER_PID" ] || kill "$LISTENER_PID" 2>/dev/null || true
+	nft delete table inet ozs_test 2>/dev/null || true
 	[ -z "$LOGD_PID" ] || kill "$LOGD_PID" 2>/dev/null || true
 	[ -z "$UBUS_PID" ] || kill "$UBUS_PID" 2>/dev/null || true
 	rm -rf "$WORK"
@@ -304,5 +323,72 @@ for msg in 'ziti dump started' 'ziti dump finished'; do
 	[ "$n" = 1 ] || fail "log demotions: expected '$msg' once at DEBUG at -v 4, found $n"
 done
 echo "ok: -v 4: 'ziti dump started/finished' logged once each, at DEBUG"
+
+# A controller that accepts the connection and never answers. /proc/net/tcp shows the
+# client side by its remote address (127.0.0.1 is 0100007F there, the port in hex);
+# column 2 is the local address, column 4 the state (01 established, 0A listen), column 6
+# "<timer>:<due in 1/100 s>", column 9 the count of unanswered keepalive probes.
+SILENT_PORT=19711
+silent_addr="0100007F:$(printf '%04X' "$SILENT_PORT")"
+ucode -l socket -e "let s = socket.listen('127.0.0.1', $SILENT_PORT); if (!s) die(socket.error()); sleep(600000);" \
+	>"$WORK/listener.out" 2>&1 &
+LISTENER_PID=$!
+i=0
+until awk -v a="$silent_addr" '$2 == a && $4 == "0A" { found = 1 } END { exit !found }' /proc/net/tcp; do
+	i=$((i + 1))
+	[ "$i" -lt 20 ] || fail "controller-keepalive-idle: nothing listens on $SILENT_PORT (is ucode-mod-socket installed?): $(cat "$WORK/listener.out")"
+	sleep 1
+done
+
+rm -rf /tmp/.ziti "$WORK/identities"
+mkdir -p "$WORK/identities"
+sed "s#\"https://127.0.0.1:1\"#\"https://127.0.0.1:$SILENT_PORT\"#" "$WORK/fake.json" > "$WORK/identities/silent.json"
+"$BIN" run-host --identity-dir "$WORK/identities" --verbose 3 >"$WORK/zet-silent.out" 2>&1 &
+# The first request waits up to 15 s for the TLS answer, then the tunneler retries: sample
+# every second until the keepalive timer shows up due in 10 s or less.
+i=0
+seen=
+client=
+while [ "$i" -lt 60 ]; do
+	line=$(awk -v a="$silent_addr" '$3 == a && $4 == "01" { print $2, $6; exit }' /proc/net/tcp)
+	if [ -n "$line" ]; then
+		timer=${line#* }
+		seen="$timer"
+		if [ "${timer%%:*}" = 02 ] && [ "$((0x${timer#*:}))" -le 1000 ]; then
+			client=${line%% *}
+			break
+		fi
+	fi
+	sleep 1
+	i=$((i + 1))
+done
+[ -n "$seen" ] || fail "controller-keepalive-idle: the tunneler never connected to 127.0.0.1:$SILENT_PORT: $(cat "$WORK/zet-silent.out")"
+[ -n "$client" ] || fail "controller-keepalive-idle: expected the keepalive timer (02) due in at most 10 s on the controller connection, last seen timer:due '$seen'"
+echo "ok: controller-keepalive-idle (keepalive probes start after at most 10 s of quiet)"
+
+# Now the answers stop, as on a path that loses the way back: the first probe goes
+# unanswered after 10 s, and the next one must follow within a second (the count reaches 2)
+# before the connection closes at about 15 s.
+nft add table inet ozs_test 2>"$WORK/nft.err" \
+	|| fail "controller-keepalive-idle: nft cannot add a table (the container needs NET_ADMIN): $(cat "$WORK/nft.err")"
+nft add chain inet ozs_test input '{ type filter hook input priority 0; policy accept; }'
+nft add rule inet ozs_test input tcp sport "$SILENT_PORT" drop
+i=0
+probes=0
+while [ "$i" -lt 25 ]; do
+	n=$(awk -v l="$client" -v a="$silent_addr" '$2 == l && $3 == a { print $9; exit }' /proc/net/tcp)
+	[ -n "$n" ] || break
+	[ "$n" -le "$probes" ] || probes="$n"
+	[ "$probes" -lt 2 ] || break
+	sleep 1
+	i=$((i + 1))
+done
+nft delete table inet ozs_test
+stop_tunneler
+kill "$LISTENER_PID" 2>/dev/null || true
+wait "$LISTENER_PID" 2>/dev/null || true
+LISTENER_PID=
+[ "$probes" -ge 2 ] || fail "controller-keepalive-idle: expected 2 unanswered keepalive probes a second apart, saw $probes before the connection closed"
+echo "ok: controller-keepalive-idle (unanswered probes repeat every second)"
 
 echo "PASS: static and runtime checks"

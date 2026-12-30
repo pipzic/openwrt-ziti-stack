@@ -3,7 +3,7 @@
 @@ -18,6 +18,12 @@
  #include <stdlib.h>
  #include <string.h>
-
+ 
 +#if !defined(_WIN32)
 +#include <netinet/in.h>
 +#include <netinet/tcp.h>
@@ -13,16 +13,31 @@
  #include "um_debug.h"
  #include "win32_compat.h"
  #include "http_req.h"
-@@ -384,6 +390,15 @@ static void tr_connect_cb(uv_os_sock_t sock, int status, void *ctx) {
+@@ -422,6 +428,30 @@
      c->connect_req = NULL;
      if (status < 0) goto on_error;
-
+ 
 +#if defined(TCP_USER_TIMEOUT)
 +    // Abort the connection when sent data stays unacknowledged for 15s
 +    // (black-holed path); keepalive does not fire while data is in flight.
 +    {
 +        unsigned int user_timeout_ms = 15000;
 +        setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, (const void *) &user_timeout_ms, sizeof(user_timeout_ms));
++    }
++#endif
++#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL)
++    // Probe a quiet connection after 10s and then every second, so a request
++    // whose answer never arrives fails too: with the user timeout above, about
++    // 15s after the last packet received. tlsuv_stream_keepalive() sets the
++    // first delay only through TCP_KEEPALIVE, which Linux C libraries lack, so
++    // the system default applies instead (120s on OpenWrt).
++    {
++        int keepalive_on = 1;
++        int keepalive_idle_s = 10;
++        int keepalive_intvl_s = 1;
++        setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, (const void *) &keepalive_on, sizeof(keepalive_on));
++        setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, (const void *) &keepalive_idle_s, sizeof(keepalive_idle_s));
++        setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, (const void *) &keepalive_intvl_s, sizeof(keepalive_intvl_s));
 +    }
 +#endif
 +
