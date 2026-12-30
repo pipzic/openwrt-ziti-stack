@@ -79,9 +79,6 @@ msgstr "Задержка перед первой проверкой после �
 msgid "Delays before restart attempts when the tunnel is unresponsive or disconnected despite internet access, in seconds. The last delay repeats. Default: 30, 120, 600, 1800."
 msgstr "Задержки перед попытками перезапуска в секундах, если туннель не отвечает или не подключается при работающем интернете. Последняя задержка повторяется. По умолчанию: 30, 120, 600, 1800."
 
-msgid "Delete identity %q? This cannot be undone."
-msgstr "Удалить identity %q? Это действие необратимо."
-
 msgid "Disable"
 msgstr "Выключить"
 
@@ -93,9 +90,6 @@ msgstr "Включить"
 
 msgid "Enable watchdog"
 msgstr "Включить watchdog"
-
-msgid "Enabled"
-msgstr "Включено"
 
 msgid "Enroll"
 msgstr "Enroll"
@@ -166,9 +160,6 @@ msgstr "Нет связи с контроллером или маршрутиз�
 msgid "No file selected"
 msgstr "Файл не выбран"
 
-msgid "No identities enrolled"
-msgstr "Нет добавленных identity"
-
 msgid "No identities enrolled."
 msgstr "Нет добавленных identity."
 
@@ -180,9 +171,6 @@ msgstr "Нет доступных сервисов; включён обход т
 
 msgid "Not checked: the watchdog is off"
 msgstr "Не проверяется: watchdog выключен"
-
-msgid "One-time .jwt file from your controller. The tunnel restarts when the identity is uploaded."
-msgstr "Одноразовый файл .jwt с контроллера. При загрузке identity туннель перезапускается."
 
 msgid "OpenZiti"
 msgstr "OpenZiti"
@@ -510,3 +498,117 @@ msgstr "Для проверки обновлений нужен доступ н�
 
 msgid "Enter an IPv4 address or a subnet like 192.0.2.0/24"
 msgstr "Введите адрес IPv4 или подсеть вида 192.0.2.0/24"
+
+msgid "Used by the router"
+msgstr "Для роутера"
+
+msgid "Connection"
+msgstr "Соединение"
+
+msgid "None: the router uses no Ziti identity"
+msgstr "Нет: роутер не использует identity Ziti"
+
+msgid "None"
+msgstr "Нет"
+
+msgid "Not used"
+msgstr "Не используется"
+
+msgid "Use"
+msgstr "Использовать"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Identity"
+msgstr "Identity"
+
+msgid "(file missing)"
+msgstr "(файл не найден)"
+
+msgid "Not chosen: every enabled identity is used"
+msgstr "Не выбрана: используются все включённые identity"
+
+msgid "Choose the identity on the Identities page."
+msgstr "Выберите identity на странице «Identity»."
+
+msgid "Change the router identity"
+msgstr "Смена identity роутера"
+
+msgid "Changing the router identity. This takes about 10 seconds..."
+msgstr "Идёт смена identity роутера, около 10 секунд…"
+
+msgid "The router will use only %s. Other identities stay in the list and are not loaded. The tunnel restarts and connections drop for a few seconds."
+msgstr "Роутер будет использовать только %s. Остальные identity останутся в списке, но загружаться не будут. Туннель перезапустится, соединения прервутся на несколько секунд."
+
+msgid "The router will stop using Ziti. Identities stay in the list. The tunnel stops."
+msgstr "Роутер перестанет использовать Ziti. Identity останутся в списке. Туннель будет остановлен."
+
+msgid "The router now uses %s."
+msgstr "Роутер теперь использует %s."
+
+msgid "The router now uses no identity."
+msgstr "Роутер больше не использует identity."
+
+msgid "Cannot change the router identity: %s"
+msgstr "Не удалось сменить identity роутера: %s"
+
+msgid "The chosen identity %s is not in the list. Nothing is loaded. Choose another one or enroll a new one."
+msgstr "Выбранной identity %s нет в списке, ничего не загружено. Выберите другую или добавьте новую."
+
+msgid "More than one identity is loaded. Choose the one the router should use; the others will stay in the list."
+msgstr "Загружено больше одной identity. Выберите ту, которую будет использовать роутер; остальные останутся в списке."
+
+msgid "Only this identity is enabled, so the router uses it. Click it to make the choice permanent."
+msgstr "Включена только эта identity, поэтому роутер использует её. Нажмите на неё, чтобы закрепить выбор."
+
+msgid "Changing identities requires write access."
+msgstr "Для изменения identity нужен доступ на запись."
+
+msgid "The router does not use this identity. Choose it for the router first."
+msgstr "Роутер не использует эту identity. Сначала выберите её для роутера."
+
+msgid "This identity is used by the router. Choose another identity or None first."
+msgstr "Эту identity использует роутер. Сначала выберите другую identity или «Нет»."
+
+msgid "Choose which identity the router uses first, then enroll."
+msgstr "Сначала выберите identity для роутера, потом добавляйте новую."
+
+msgid "Identity added"
+msgstr "Identity добавлена"
+
+msgid "Added. The router uses this identity now."
+msgstr "Добавлено. Роутер теперь использует эту identity."
+
+msgid "Added to the list. The router uses no identity yet. Choose one in the table."
+msgstr "Добавлено в список. Роутер пока не использует identity. Выберите её в таблице."
+
+msgid "Added to the list. The router keeps using its current identity."
+msgstr "Добавлено в список. Роутер продолжает использовать прежнюю identity."
+
+msgid "Delete identity %q? The file is removed from the router and cannot be restored. The identity can also be removed on the controller."
+msgstr "Удалить identity %q? Файл будет удалён с роутера без возможности восстановления. Саму identity можно также удалить на контроллере."
+
+msgid "Disable identity %q? The router stops using its connection until you enable it again."
+msgstr "Выключить identity %q? Роутер не будет использовать её соединение, пока вы снова не включите."
+
+msgid "One-time .jwt file from your controller. The identity is added to the list. If the router has no identity yet, it becomes the router's identity and the tunnel starts."
+msgstr "Одноразовый файл .jwt с контроллера. Identity добавляется в список. Если у роутера ещё нет identity, она станет identity роутера и туннель запустится."
+
+msgid "No identity chosen or enrolled for the router"
+msgstr "Для роутера не выбрана и не добавлена ни одна identity"
+
+msgid "Cannot change the router identity."
+msgstr "Не удалось сменить identity роутера."
+
+msgid "Cannot remove the identity."
+msgstr "Не удалось удалить identity."
+
+msgid "The identity name is not valid."
+msgstr "Недопустимое имя identity."
+
+msgid "The state may have changed. Close this window to see the current one."
+msgstr "Состояние могло измениться. Закройте окно, чтобы увидеть текущее."

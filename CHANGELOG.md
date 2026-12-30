@@ -4,6 +4,27 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r36 - 2026-12-31
+
+The router now uses one identity that you choose.
+
+### Added
+
+- **One identity for the router.** The Identities page has a column with one choice per identity and a choice **None**. The router uses only the chosen identity. Two cannot be chosen. The others stay in the list and can be enrolled, removed and chosen later. Choosing restarts the tunnel and drops connections for a few seconds.
+- The Status page shows which identity the router uses.
+- **Readable names in the list.** An identity that the router does not use is shown by its last known name. A new one is shown by the name of its `.jwt` file until it connects for the first time.
+
+### Changed
+
+- **Nothing changes by itself.** After the upgrade the router keeps loading its enabled identities, as before, and the Identities page asks you to choose. Enrolling a new identity does not switch the router to it, unless the list was empty. If exactly one identity is enabled and you have not chosen, it is chosen when you enroll another one. With several enabled, enrolling asks you to choose first.
+- The identity the router uses cannot be removed. Choose another one or **None** first.
+- Turning an identity off and on works only for the identity the router uses. **Disable** asks for confirmation.
+- The tunneler keeps its runtime data for the chosen identity in `/etc/ziti/state/<id>/`.
+
+### Fixed
+
+- **Names as text.** The pages put identity names and controller addresses into the page as HTML. A name with HTML in it, set on the controller, could run code in the browser of whoever opened the page. All values are now shown as plain text.
+
 ## 1.22.1-r35 - 2026-12-30
 
 This release fixes problems found in a full review of the code. There are no new features.

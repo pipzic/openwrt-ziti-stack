@@ -18,6 +18,7 @@ set -u
 ZET_BIN="/usr/bin/ziti-edge-tunnel"
 GUARD="/usr/libexec/ziti-boot-guard"
 INIT="/etc/init.d/ziti-edge-tunnel"
+IDENT_DIR="/etc/ziti/identities"
 JWT_STAGE_DIR="/var/run/ziti-jwt"
 JOB_DIR="/var/run/ziti-job"
 
@@ -37,6 +38,13 @@ emit_error() {
 		json_close_object
 		json_dump
 	)
+}
+
+# An identity id is a file name in the common list: no path, and not a reserved word.
+valid_id() {
+	case "$1" in
+		''|.|..|none|config|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
 }
 
 # ---------- background jobs ----------
@@ -101,6 +109,27 @@ method_job_status() {
 
 # ---------- methods ----------
 
+# The router's choice from UCI, as the init script reads it: unset is legacy, an invalid
+# value counts as none, and missing is true when the chosen file is not in the list.
+router_identity_json() {
+	local opt mode=id id="" name="" missing=false
+	opt=$(uci -q get ziti.main.identity)
+	case "$opt" in
+		'')   mode=legacy ;;
+		none) mode=none ;;
+		*)    if valid_id "$opt"; then
+				id=$opt
+				[ -s "$IDENT_DIR/$id.json" ] || missing=true
+			else
+				mode=none
+			fi ;;
+	esac
+	# The guard keeps the readable name next to the identity file.
+	[ -z "$id" ] || name=$(cat "$IDENT_DIR/$id.name" 2>/dev/null)
+	printf '{"mode":"%s","id":"%s","name":"%s","missing":%s}' "$mode" "$id" \
+		"$(printf '%s' "$name" | sed 's/\\/\\\\/g; s/"/\\"/g')" "$missing"
+}
+
 method_status() {
 	local running=false autostart=false version="" state guard
 	pidof ziti-edge-tunnel >/dev/null 2>&1 && running=true
@@ -111,8 +140,8 @@ method_status() {
 	# The guard's own JSON goes along whole: fabric hosts, warnings, settings waiting for a reboot.
 	guard=$("$GUARD" state)
 	state=$(printf '%s' "$guard" | jsonfilter -e '@.state' 2>/dev/null) || guard='{}'
-	printf '{"running":%s,"autostart":%s,"version":"%s","state":"%s","guard":%s}\n' \
-		"$running" "$autostart" "$version" "$state" "${guard:-\{\}}"
+	printf '{"running":%s,"autostart":%s,"version":"%s","state":"%s","identity":%s,"guard":%s}\n' \
+		"$running" "$autostart" "$version" "$state" "$(router_identity_json)" "${guard:-\{\}}"
 }
 
 method_list_identities() {
@@ -120,9 +149,10 @@ method_list_identities() {
 }
 
 method_enroll() {
-	local args jwt jwt_file
+	local args jwt name jwt_file
 	args="$(cat)"
 	jwt=$(printf '%s' "$args" | jsonfilter -e '@.jwt' 2>/dev/null)
+	name=$(printf '%s' "$args" | jsonfilter -e '@.name' 2>/dev/null)
 	if [ -z "$jwt" ]; then
 		emit_error "invalid_args" "jwt required"
 		return
@@ -141,15 +171,20 @@ method_enroll() {
 		return
 	}
 	printf '%s' "$jwt" > "$jwt_file"
-	job_start enroll do_enroll "$jwt_file"
+	job_start enroll do_enroll "$jwt_file" "$name"
 }
 
 # The job owns the token file and removes it however enrollment ends.
 do_enroll() {
-	local out rc code message=""
-	out=$("$GUARD" enroll "$1")
+	local out rc code message="" id selected=false
+	out=$("$GUARD" enroll "$1" "$2")
 	rc=$?
 	rm -f "$1"
+	if [ "$rc" -eq 7 ]; then
+		# Nothing was written: the router's identity has to be chosen first.
+		emit_error "router_choice_needed" ""
+		return
+	fi
 	if [ "$rc" -ne 0 ]; then
 		# The guard prints a reason word, followed by text only for an unknown failure.
 		code=${out%% *}
@@ -157,7 +192,10 @@ do_enroll() {
 		emit_error "$code" "$message"
 		return
 	fi
-	printf '{"ok":true,"id":"%s"}\n' "$out"
+	# The guard prints the new id, then "selected" when it became the router's identity.
+	id=$(printf '%s\n' "$out" | sed -n 1p)
+	[ "$(printf '%s\n' "$out" | sed -n 2p)" = "selected" ] && selected=true
+	printf '{"ok":true,"id":"%s","selected":%s}\n' "$id" "$selected"
 }
 
 method_set_identity() {
@@ -166,22 +204,58 @@ method_set_identity() {
 	id=$(printf '%s' "$args" | jsonfilter -e '@.id' 2>/dev/null)
 	en=$(printf '%s' "$args" | jsonfilter -e '@.enabled' 2>/dev/null)
 	{ [ "$en" = "true" ] || [ "$en" = "1" ]; } && on=1
-	if "$GUARD" identity-set "$id" "$on"; then
-		printf '{"ok":true}\n'
-	else
-		emit_error "set_failed" "cannot change identity; is the tunnel running?"
+	# Under the job lock: not while the router's identity is being changed or removed.
+	job_lock || return
+	"$GUARD" identity-set "$id" "$on"
+	case $? in
+		0) printf '{"ok":true}\n' ;;
+		2) emit_error "not_found" "no such identity" ;;
+		3) emit_error "not_loaded" "the router does not use this identity" ;;
+		*) emit_error "set_failed" "cannot change identity; is the tunnel running?" ;;
+	esac
+	rm -rf "$JOB_DIR/lock"
+}
+
+# Choosing stops and starts the tunnel (about 10 s), so it is a job under the same lock
+# as enroll, remove and upgrade. The guard does the whole change.
+method_set_router_identity() {
+	local args id
+	args="$(cat)"
+	id=$(printf '%s' "$args" | jsonfilter -e '@.id' 2>/dev/null)
+	if [ "$id" != "none" ] && ! valid_id "$id"; then
+		emit_error "invalid_args" "identity id required, or none"
+		return
 	fi
+	if [ "$id" != "none" ] && [ ! -s "$IDENT_DIR/$id.json" ]; then
+		emit_error "not_found" "no such identity"
+		return
+	fi
+	job_lock || return
+	job_start set_router_identity do_set_router_identity "$id"
+}
+
+do_set_router_identity() {
+	"$GUARD" identity-choose "$1" >/dev/null 2>&1
+	case $? in
+		0) printf '{"ok":true,"id":"%s"}\n' "$1" ;;
+		2) emit_error "not_found" "no such identity" ;;
+		*) emit_error "choose_failed" "cannot change the router identity" ;;
+	esac
 }
 
 method_remove_identity() {
 	local args id
 	args="$(cat)"
 	id=$(printf '%s' "$args" | jsonfilter -e '@.id' 2>/dev/null)
-	if "$GUARD" identity-remove "$id"; then
-		printf '{"ok":true}\n'
-	else
-		emit_error "not_found" "no such identity"
-	fi
+	job_lock || return
+	"$GUARD" identity-remove "$id"
+	case $? in
+		0) printf '{"ok":true}\n' ;;
+		2) emit_error "not_found" "no such identity" ;;
+		4) emit_error "in_use_router" "the router uses this identity" ;;
+		*) emit_error "remove_failed" "cannot remove identity" ;;
+	esac
+	rm -rf "$JOB_DIR/lock"
 }
 
 method_set_autostart() {
@@ -305,9 +379,10 @@ case "${1:-}" in
 {
 	"status":           { },
 	"list_identities":  { },
-	"enroll":           { "jwt": "" },
+	"enroll":           { "jwt": "", "name": "" },
 	"set_identity":     { "id": "", "enabled": false },
 	"remove_identity":  { "id": "" },
+	"set_router_identity": { "id": "" },
 	"service_action":   { "action": "" },
 	"set_autostart":    { "enabled": false },
 	"check_update":     { },
@@ -323,6 +398,7 @@ EOF
 			enroll)          method_enroll ;;
 			set_identity)    method_set_identity ;;
 			remove_identity) method_remove_identity ;;
+			set_router_identity) method_set_router_identity ;;
 			service_action)  method_service_action ;;
 			set_autostart)   method_set_autostart ;;
 			check_update)    method_check_update ;;

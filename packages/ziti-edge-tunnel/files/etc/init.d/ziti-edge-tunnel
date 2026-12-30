@@ -2,8 +2,10 @@
 # Copyright (C) 2026 OpenZiti contributors
 # Apache-2.0
 #
-# procd init for ziti-edge-tunnel. One process loads every identity in
-# /etc/ziti/identities; its config.json there keeps runtime state across reboots.
+# procd init for ziti-edge-tunnel. One process; the UCI option ziti.main.identity says
+# what it loads. Unset: every identity in /etc/ziti/identities, and the config.json
+# there keeps runtime state across reboots. An id: only that file of the list, with its
+# runtime state in /etc/ziti/state/<id>/config.json. none: nothing, no process.
 # Autostart is the ordinary rc.d link: enable and disable.
 
 START=99
@@ -12,6 +14,8 @@ USE_PROCD=1
 
 PROG=/usr/bin/ziti-edge-tunnel
 IDENTITY_DIR=/etc/ziti/identities
+# One directory per chosen identity, each holding only the tunneler's config.json.
+STATE_ROOT=/etc/ziti/state
 # ziti-boot-guard relies on this range, and on .2 being the tunneler's DNS server.
 DNS_RANGE=198.18.0.1/16
 STOP_MARK=/var/run/ziti-stopped
@@ -47,8 +51,28 @@ checked_log_level() {
 	esac
 }
 
+# Print the router's identity choice: nothing when unset (legacy, the whole directory),
+# none, or an id. A value that is not an id counts as none: the router must not get an
+# identity by accident.
+selected_identity() {
+	local v
+	v=$(uci -q get ziti.main.identity 2>/dev/null)
+	case "$v" in
+		''|none) echo "$v" ;;
+		*[!A-Za-z0-9_.-]*|.|..|config)
+			logger -t ziti "bad identity option; not starting"
+			echo none ;;
+		*) echo "$v" ;;
+	esac
+}
+
+# $1 is the choice from selected_identity.
 have_identity() {
 	local f
+	case "$1" in
+		none) return 1 ;;
+		?*) [ -s "$IDENTITY_DIR/$1.json" ]; return ;;
+	esac
 	for f in "$IDENTITY_DIR"/*.json; do
 		[ -e "$f" ] || continue
 		[ "$(basename "$f")" = "config.json" ] && continue
@@ -58,10 +82,11 @@ have_identity() {
 }
 
 start_service() {
-	local log_level
+	local log_level sel
 	config_load ziti
 	config_get log_level main log_level INFO
 	log_level=$(checked_log_level "$log_level")
+	sel=$(selected_identity)
 
 	rm -f "$STOP_MARK"
 	date +%s > "$START_MARK"
@@ -69,17 +94,28 @@ start_service() {
 	[ -e "$RESOLV_DIR/resolv.conf" ] || echo "nameserver 127.0.0.1" > "$RESOLV_DIR/resolv.conf"
 	/etc/init.d/ziti-guard start >/dev/null 2>&1
 
-	# ZET exits without an identity, and procd would respawn it forever.
-	if ! have_identity; then
-		logger -t ziti "no enrolled identities under $IDENTITY_DIR; not starting"
+	# ZET exits without an identity, and procd would respawn it forever. A chosen file
+	# that is missing never falls back to the directory.
+	if ! have_identity "$sel"; then
+		case "$sel" in
+			none) logger -t ziti "no identity chosen for the router; not starting" ;;
+			?*) logger -t ziti "chosen identity $sel not found under $IDENTITY_DIR; not starting" ;;
+			*) logger -t ziti "no enrolled identities under $IDENTITY_DIR; not starting" ;;
+		esac
 		return 0
+	fi
+	if [ -n "$sel" ]; then
+		mkdir -p "$STATE_ROOT/$sel"
+		chmod 0700 "$STATE_ROOT" "$STATE_ROOT/$sel"
+		set -- --identity-dir "$STATE_ROOT/$sel" -i "$IDENTITY_DIR/$sel.json"
+	else
+		set -- --identity-dir "$IDENTITY_DIR"
 	fi
 
 	# No --dns-upstream: the resolver refuses names that are not services, and dnsmasq
 	# asks the router's own DNS for them.
 	procd_open_instance ziti-edge-tunnel
-	procd_set_param command "$PROG" run \
-		--identity-dir "$IDENTITY_DIR" \
+	procd_set_param command "$PROG" run "$@" \
 		--dns-ip-range "$DNS_RANGE" \
 		--verbose "$(verbosity_for "$log_level")"
 	procd_set_param respawn 3600 5 0

@@ -36,9 +36,12 @@ jobs:
         run: |
           shellcheck -s dash -S warning packages/ziti-edge-tunnel/files/usr/libexec/ziti-boot-guard \
             tests/guard.sh tests/bin/jsonfilter scripts/test-binary.sh scripts/test-in-rootfs.sh \
-            tests/releases.sh scripts/detect-releases.sh scripts/add-releases.sh scripts/check-deps.sh
+            tests/releases.sh scripts/detect-releases.sh scripts/add-releases.sh scripts/check-deps.sh \
+            tests/rpcd.sh packages/luci-app-ziti/root/usr/libexec/rpcd/ziti
           sh tests/guard.sh
           dash tests/guard.sh
+          sh tests/rpcd.sh
+          dash tests/rpcd.sh
           sh tests/releases.sh
           dash tests/releases.sh
       # The key's hash that install.sh and the README snippet check the download against must be

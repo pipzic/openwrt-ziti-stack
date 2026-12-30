@@ -4,6 +4,10 @@
 
 config ziti 'main'
 	option log_level 'INFO'
+	# The identity the router uses, from /etc/ziti/identities. Unset: every identity in
+	# the directory is loaded. An id: only /etc/ziti/identities/<id>.json. none: the
+	# router uses no identity and the tunnel does not start. Applied at the next restart.
+	# option identity 'office'
 	# Firewall zones whose traffic may enter the tunnel.
 	# list source_zones 'lan'
 	# Watchdog: checks the tunnel and sends traffic around it while it is broken.

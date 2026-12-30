@@ -268,6 +268,278 @@ case_lifecycle() {
 	echo "ok: lifecycle (install, setup, removal)"
 }
 
+# Which identity the tunneler loads, with the real binary and the real init script of the
+# package (design: one identity for the router, section 1.7). No controller is needed to
+# load an identity: the fake ones point at a port that refuses connections, so the tunneler
+# lists them (with no services) and keeps retrying. run-host needs no tun device, and the
+# process is stopped by pid, as scripts/test-binary.sh does. Nothing here is a router: no
+# procd, so the init script runs with its three procd_* functions replaced by recorders.
+#
+# Why the state directory is one per identity (the control run in step 3): a state
+# directory keeps the entry of every identity it has seen, and the tunneler lists every
+# entry whose file still exists, loaded or not.
+case_identity() {
+	local T=/tmp/identity-test L S SH L2 i
+	prepare
+	trust_feed
+	use_feed "$FEED"
+	apk update
+	retry apk add --no-scripts ziti-edge-tunnel
+	# The post-install script makes this group; without it the tunneler opens no control socket.
+	grep -q '^ziti:' /etc/group || echo 'ziti:x:900:' >> /etc/group
+	mkdir -p "$T"
+	L="$T/list"
+	S="$T/state"
+	trap 'identity_stop_tunneler' EXIT
+	identity_make_fakes "$T" "$L"
+
+	# 1. A state directory and -i A: exactly A is loaded, B (in the same list) never appears.
+	identity_start --identity-dir "$S/A" -i "$L/A.json"
+	identity_wait 1
+	sleep 3
+	expect_equal "(1) loaded identities" "$(identity_names)" "A.json"
+	expect_equal "(1) Identifier is the path as given" "$(identity_ids)" "$L/A.json"
+	i=0
+	while [ ! -f "$S/A/config.json" ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done
+	[ -f "$S/A/config.json" ] || fail "(1) no config.json in the state directory $S/A: $(ls "$S/A")"
+	[ ! -e "$L/config.json" ] || fail "(1) config.json appeared in the identity list"
+	expect_equal "(1) the identity list" "$(cd "$L" && echo *)" "A.json B.json"
+	expect_equal "(1) Active" "$(identity_active A)" true
+	echo "ok: identity (1) one identity from a state directory and -i"
+
+	# 2. Switching it off is kept in the state directory, also after another start. Without a
+	# tun device (run-host) the tunneler ends when its only identity is off, so the saved
+	# state is read, not the control socket. With a tun device it stays up.
+	ziti-edge-tunnel on_off_identity -i "$L/A.json" -o f >/dev/null 2>&1 || fail "(2) on_off_identity failed"
+	i=0
+	while [ "$(identity_saved "$S/A")" != false ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done
+	expect_equal "(2) saved Active after switching off" "$(identity_saved "$S/A")" false
+	identity_stop_tunneler
+	ziti-edge-tunnel run-host --identity-dir "$S/A" -i "$L/A.json" --verbose 3 >/tmp/identity-test/zet.out 2>&1 &
+	sleep 10
+	expect_equal "(2) saved Active after another start" "$(identity_saved "$S/A")" false
+	echo "ok: identity (2) switched off stays off after a restart"
+
+	# 3. After A, B with its own state directory: only B is listed (A's file still exists).
+	identity_stop_tunneler
+	identity_start --identity-dir "$S/B" -i "$L/B.json"
+	identity_wait 1
+	sleep 3
+	expect_equal "(3) loaded identities after A, own state directories" "$(identity_names)" "B.json"
+	identity_stop_tunneler
+	echo "ok: identity (3) a state directory per identity lists only the chosen one"
+
+	# The control: one state directory shared by A and then B lists A too.
+	SH="$T/shared"
+	identity_start --identity-dir "$SH" -i "$L/A.json"
+	identity_wait 1
+	i=0
+	while [ ! -f "$SH/config.json" ] && [ "$i" -lt 20 ]; do sleep 1; i=$((i + 1)); done
+	[ -f "$SH/config.json" ] || echo "note: identity (3 control) no config.json in the shared state directory; control skipped"
+	sleep 1
+	identity_stop_tunneler
+	identity_start --identity-dir "$SH" -i "$L/B.json"
+	identity_wait_name B.json
+	sleep 3
+	# An assumption about the upstream tunneler, not a defect of this package: a difference
+	# is reported, not failed.
+	if [ "$(identity_names)" = "A.json B.json" ]; then
+		echo "ok: identity (3 control) a shared state directory keeps A in the list"
+	else
+		echo "note: identity (3 control) the shared state directory listed '$(identity_names)': upstream behaviour changed, review the one-directory-per-identity layout"
+	fi
+	identity_stop_tunneler
+
+	# 4. --identity-dir on the list alone (no choice) loads every file.
+	L2="$T/list2"
+	mkdir -p "$L2"
+	cp "$L/A.json" "$L/B.json" "$L2/"
+	identity_start --identity-dir "$L2"
+	identity_wait 2
+	sleep 3
+	expect_equal "(4) loaded identities from the whole directory" "$(identity_names)" "A.json B.json"
+	identity_stop_tunneler
+	echo "ok: identity (4) no choice loads the whole directory"
+
+	identity_init_cases
+}
+
+# A key and a self-signed certificate made by px5g (as in test-binary.sh), two identity
+# files A and B made of them, and a controller address that refuses connections.
+identity_make_fakes() {
+	px5g selfsigned -newkey ec -pkeyopt ec_paramgen_curve:P-256 -days 2 -subj /CN=test \
+		-keyout "$1/key.pem" -out "$1/cert.pem" >/dev/null 2>&1 \
+		|| fail "px5g could not make a test certificate"
+	mkdir -p "$2"
+	{
+		printf '{"ztAPI":"https://127.0.0.1:1","id":{"key":"pem:'
+		awk '{ printf "%s\\n", $0 }' "$1/key.pem"
+		printf '","cert":"pem:'
+		awk '{ printf "%s\\n", $0 }' "$1/cert.pem"
+		printf '","ca":"pem:'
+		awk '{ printf "%s\\n", $0 }' "$1/cert.pem"
+		printf '"}}\n'
+	} > "$2/A.json"
+	cp "$2/A.json" "$2/B.json"
+}
+
+# The tunneler may leave its first process behind under emulation: stop whatever runs
+# under its name and wait until nothing does.
+identity_stop_tunneler() {
+	local n=0
+	while [ -n "$(pidof ziti-edge-tunnel 2>/dev/null)" ] && [ "$n" -lt 20 ]; do
+		# shellcheck disable=SC2046
+		kill $(pidof ziti-edge-tunnel) 2>/dev/null || true
+		sleep 1
+		n=$((n + 1))
+	done
+	[ -z "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || fail "the tunneler does not stop"
+	rm -rf /tmp/.ziti
+}
+
+# identity_start <run-host arguments>: start it and wait until it answers the control socket.
+identity_start() {
+	local i=0
+	rm -rf /tmp/.ziti
+	# The tunneler creates only the last directory of the path; the init script makes the rest.
+	mkdir -p /tmp/identity-test/state
+	ziti-edge-tunnel run-host "$@" --verbose 3 >/tmp/identity-test/zet.out 2>&1 &
+	until ziti-edge-tunnel tunnel_status >/tmp/identity-test/status.out 2>&1; do
+		i=$((i + 1))
+		[ "$i" -lt 120 ] || fail "the tunneler did not answer 'tunnel_status': $(cat /tmp/identity-test/zet.out /tmp/identity-test/status.out)"
+		sleep 1
+	done
+}
+
+# The Identifier of every identity the tunneler lists, one per line, sorted.
+identity_ids() {
+	ziti-edge-tunnel tunnel_status 2>/dev/null | jsonfilter -e '@.Data.Identities[*].Identifier' | sort || true
+}
+
+# The same as base names on one line.
+identity_names() {
+	identity_ids | sed 's#.*/##' | tr '\n' ' ' | sed 's/ $//'
+}
+
+# identity_saved <state directory>: the saved on/off state of its identity.
+identity_saved() {
+	jsonfilter -i "$1/config.json" -e '@.Identities[0].Active' 2>/dev/null || true
+}
+
+# identity_active <id>: true or false, as the tunneler reports it.
+identity_active() {
+	ziti-edge-tunnel tunnel_status 2>/dev/null \
+		| jsonfilter -e "@.Data.Identities[@.Identifier=\"/tmp/identity-test/list/$1.json\"].Active" || true
+}
+
+# identity_wait <count>: until the tunneler lists at least that many identities.
+identity_wait() {
+	local i=0 n
+	while [ "$i" -lt 120 ]; do
+		n=$(identity_ids | grep -c .) || n=0
+		[ "$n" -ge "$1" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	fail "the tunneler lists fewer than $1 identities: '$(identity_ids)'; $(cat /tmp/identity-test/zet.out)"
+}
+
+# identity_wait_name <file name>: until the tunneler lists that identity.
+identity_wait_name() {
+	local i=0
+	while [ "$i" -lt 120 ]; do
+		case " $(identity_names) " in *" $1 "*) return 0 ;; esac
+		sleep 1
+		i=$((i + 1))
+	done
+	fail "the tunneler does not list $1: '$(identity_ids)'; $(cat /tmp/identity-test/zet.out)"
+}
+
+# The packaged init script, as installed: for each value of ziti.main.identity, the command
+# line it hands to procd. Only procd_open_instance, procd_set_param and procd_close_instance
+# are replaced (they record what they get, one argument per line); /lib/functions.sh, uci
+# and the script's own functions are real. /etc/init.d/ziti-guard start inside start_service
+# does nothing in the container (no procd, no ubus), as in the lifecycle case.
+identity_init_cases() {
+	local d=/etc/ziti/identities log=/tmp/identity-test/procd.log
+	mkdir -p "$d"
+	echo '{}' > "$d/A.json"
+	echo '{}' > "$d/B.json"
+	cat > /tmp/identity-test/run-init.sh <<'DRIVER'
+. /lib/functions.sh
+procd_open_instance() { echo "open $*" >> "$PROCD_LOG"; }
+procd_set_param() {
+	echo "param $1" >> "$PROCD_LOG"
+	[ "$1" = command ] || return 0
+	shift
+	for a in "$@"; do echo "arg $a" >> "$PROCD_LOG"; done
+}
+procd_close_instance() { echo close >> "$PROCD_LOG"; }
+. /etc/init.d/ziti-edge-tunnel
+start_service
+DRIVER
+	uci -q get ziti.main >/dev/null || uci set ziti.main=ziti
+
+	# unset: today's command line, the whole directory.
+	identity_init_run unset
+	identity_expect_arg "init unset" --identity-dir "$d"
+	[ "$(grep -c '^arg -i$' "$log")" = 0 ] || fail "init unset: passes -i: $(cat "$log")"
+	[ ! -e /etc/ziti/state/A ] || fail "init unset: made a state directory"
+
+	# an empty option is the same as unset.
+	identity_init_run ''
+	identity_expect_arg "init empty" --identity-dir "$d"
+
+	# an id: only that file, state in its own directory.
+	identity_init_run A
+	identity_expect_arg "init id" --identity-dir /etc/ziti/state/A
+	identity_expect_arg "init id" -i "$d/A.json"
+	[ "$(grep -c '^arg -i$' "$log")" = 1 ] || fail "init id: expected exactly one -i: $(cat "$log")"
+	[ "$(grep -c '^arg --identity-dir$' "$log")" = 1 ] || fail "init id: expected exactly one --identity-dir: $(cat "$log")"
+	[ -d /etc/ziti/state/A ] || fail "init id: no state directory /etc/ziti/state/A"
+	expect_equal "init id: mode of the state directory" "$(ls -ld /etc/ziti/state/A | cut -c1-10)" drwx------
+	[ ! -e /etc/ziti/state/B ] || fail "init id: made a state directory for another identity"
+
+	# none, a missing file and an invalid value: nothing is started.
+	identity_init_run none
+	identity_expect_no_instance "init none"
+	identity_init_run Z
+	identity_expect_no_instance "init missing file"
+	identity_init_run ../x
+	identity_expect_no_instance "init invalid id"
+
+	uci -q delete ziti.main.identity || true
+	uci commit ziti
+	echo "ok: identity (init script: unset, empty, id, none, missing file, invalid id)"
+}
+
+# identity_init_run <option value | unset>: set the option and run start_service once.
+identity_init_run() {
+	rm -f /tmp/identity-test/procd.log
+	if [ "$1" = unset ]; then
+		uci -q delete ziti.main.identity || true
+	else
+		uci set "ziti.main.identity=$1"
+	fi
+	uci commit ziti
+	PROCD_LOG=/tmp/identity-test/procd.log sh /tmp/identity-test/run-init.sh >/tmp/identity-test/init.out 2>&1 \
+		|| fail "the init script failed with identity '$1': $(cat /tmp/identity-test/init.out)"
+	touch /tmp/identity-test/procd.log
+}
+
+# identity_expect_arg <what> <option> <value>: the command line holds "<option> <value>".
+identity_expect_arg() {
+	awk -v o="$2" -v v="$3" '
+		$0 == "arg " o { want = 1; next }
+		want { if ($0 == "arg " v) found = 1; want = 0 }
+		END { exit !found }' /tmp/identity-test/procd.log \
+		|| fail "$1: the command line has no '$2 $3': $(cat /tmp/identity-test/procd.log)"
+}
+
+identity_expect_no_instance() {
+	[ ! -s /tmp/identity-test/procd.log ] || fail "$1: the init script started an instance: $(cat /tmp/identity-test/procd.log)"
+}
+
 case "$test_case" in
 	install)   case_install ;;
 	wrong-key) case_wrong_key ;;
@@ -275,6 +547,7 @@ case "$test_case" in
 	binary)    case_binary ;;
 	guard-unit) case_guard_unit ;;
 	lifecycle) case_lifecycle ;;
+	identity)  case_identity ;;
 	*)         fail "unknown test case: $test_case" ;;
 esac
 echo "PASS: $test_case on $release"

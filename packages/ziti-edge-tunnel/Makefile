@@ -62,6 +62,7 @@ endef
 define Package/ziti-edge-tunnel/conffiles
 /etc/config/ziti
 /etc/ziti/identities/
+/etc/ziti/state/
 endef
 
 define Package/ziti-edge-tunnel/prerm
@@ -226,12 +227,14 @@ define Package/ziti-edge-tunnel/install
 
 	$(INSTALL_DIR) $(1)/etc/ziti
 	$(INSTALL_DIR) $(1)/etc/ziti/identities
+	$(INSTALL_DIR) $(1)/etc/ziti/state
 endef
 
 define Package/ziti-edge-tunnel/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 chmod 0700 /etc/ziti/identities 2>/dev/null
+chmod 0700 /etc/ziti/state 2>/dev/null
 
 # Create the 'ziti' system group if missing. ZET expects it to exist
 # for its IPC socket server (`tunnel_status` etc); without it the

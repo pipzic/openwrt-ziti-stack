@@ -13,9 +13,11 @@
 #   fabric-scan <input> <generation> <cursor>  One batch of fabric host lookups (background).
 #   probes [status-file]  Print the size of the address pool and the picks of one check.
 #   identities          Print the identities and their state as JSON.
-#   enroll <jwt-file>   Enroll an identity and restart the tunnel to load it.
-#   identity-set <id> <0|1>   Turn an identity off or on.
-#   identity-remove <id>      Delete an identity.
+#   enroll <jwt-file>   Enroll an identity: first line its id, second line "selected" when
+#                       it became the router's identity. Exit 7: choose one first.
+#   identity-choose <id|none>  Choose the one identity the router uses (or none).
+#   identity-set <id> <0|1>   Turn the router's identity off or on.
+#   identity-remove <id>      Delete an identity from the list.
 #   setup               Create the firewall zone and forwardings, apply the dnsmasq changes.
 #   uninstall           Undo the bypass, the blocking and exception rules and tables, the dnsmasq
 #                       changes and the firewall sections.
@@ -23,7 +25,8 @@
 set -u
 
 IDENT_DIR="/etc/ziti/identities"
-RUNTIME="$IDENT_DIR/config.json"
+# The runtime state of the chosen identity lives in $STATE_ROOT/<id>/config.json.
+STATE_ROOT="/etc/ziti/state"
 INIT="/etc/init.d/ziti-edge-tunnel"
 ZET="ziti-edge-tunnel"
 
@@ -100,9 +103,7 @@ url_host() {
 
 list_controllers() {
 	local f url
-	for f in "$IDENT_DIR"/*.json; do
-		[ -e "$f" ] || continue
-		[ "$f" = "$RUNTIME" ] && continue
+	list_identities | while IFS= read -r f; do
 		url=$(jsonfilter -i "$f" -e '@.ztAPI' 2>/dev/null)
 		[ -n "$url" ] && echo "$url"
 		jsonfilter -i "$f" -e '@.ztAPIs[*]' 2>/dev/null
@@ -1925,27 +1926,57 @@ cmd_watchdog() {
 # Control characters are dropped: JSON does not allow them raw.
 json_str() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
-# Prints a JSON array. The runtime file keeps names and on/off across stops.
+# ident_name_save <id> <name>: keep the name for the time when the identity is not loaded and
+# the tunneler cannot tell it. It lies next to the identity file and goes with it.
+ident_name_save() {
+	local name
+	name=$(printf '%s' "$2" | tr -d '\000-\037\177')
+	[ -n "$name" ] && [ "${#name}" -le 200 ] || return 0
+	[ "$name" = "$(cat "$IDENT_DIR/$1.name" 2>/dev/null)" ] && return 0
+	printf '%s\n' "$name" > "$IDENT_DIR/$1.name" && chmod 0600 "$IDENT_DIR/$1.name"
+	return 0
+}
+
+# Prints a JSON array of every file in the common list; "router" says whether the tunneler
+# loads it. The runtime file keeps names and on/off across stops.
 identities_json() {
-	local status dump f id name active st first=1 running=0 file_status ctrl block
+	local status dump f id name active st first=1 running=0 file_status ctrl block rt loaded routed
 	status=$(mktemp) && dump=$(mktemp) || { echo '[]'; return; }
 	if tunnel_running; then
 		running=1
 		bounded "$status" "$(cfg_status_timeout)" "$ZET" tunnel_status || : > "$status"
 		bounded "$dump" "$(cfg_status_timeout)" "$ZET" dump || : > "$dump"
 	fi
+	rt=$(runtime_file)
+	loaded=$(list_identities)
 	printf '['
 	for f in "$IDENT_DIR"/*.json; do
 		[ -e "$f" ] || continue
-		[ "$f" = "$RUNTIME" ] && continue
+		[ "$f" = "$IDENT_DIR/config.json" ] && continue
 		id=$(basename "$f" .json)
-		file_status="$status"
-		[ -s "$file_status" ] && name=$(jsonfilter -i "$file_status" -e "@.Data.Identities[@.Identifier=\"$f\"].Name" 2>/dev/null) || name=
-		[ -n "$name" ] || name=$(jsonfilter -i "$RUNTIME" -e "@.Identities[@.Identifier=\"$f\"].Name" 2>/dev/null)
-		active=$(jsonfilter -i "$RUNTIME" -e "@.Identities[@.Identifier=\"$f\"].Active" 2>/dev/null)
-		[ -s "$file_status" ] && active=$(jsonfilter -i "$file_status" -e "@.Data.Identities[@.Identifier=\"$f\"].Active" 2>/dev/null)
+		routed=false
+		echo "$loaded" | grep -qxF "$f" && routed=true
 		ctrl=$(jsonfilter -i "$f" -e '@.ztAPI' 2>/dev/null)
-		if [ "$active" = false ]; then
+		name=''
+		active=''
+		if [ "$routed" = true ]; then
+			file_status="$status"
+			[ -s "$file_status" ] && name=$(jsonfilter -i "$file_status" -e "@.Data.Identities[@.Identifier=\"$f\"].Name" 2>/dev/null)
+			[ -n "$name" ] || name=$(jsonfilter -i "$rt" -e "@.Identities[@.Identifier=\"$f\"].Name" 2>/dev/null)
+			active=$(jsonfilter -i "$rt" -e "@.Identities[@.Identifier=\"$f\"].Active" 2>/dev/null)
+			[ -s "$file_status" ] && active=$(jsonfilter -i "$file_status" -e "@.Data.Identities[@.Identifier=\"$f\"].Active" 2>/dev/null)
+		fi
+		# Before the first authentication the tunneler names an identity by its path.
+		case "$name" in /*) name= ;; esac
+		if [ -n "$name" ]; then
+			ident_name_save "$id" "$name"
+		else
+			name=$(cat "$IDENT_DIR/$id.name" 2>/dev/null)
+		fi
+		if [ "$routed" != true ]; then
+			st=unused
+			active=false
+		elif [ "$active" = false ]; then
 			st=disabled
 		elif [ "$running" != 1 ]; then
 			st=stopped
@@ -1962,22 +1993,69 @@ identities_json() {
 		fi
 		[ "$first" = 1 ] || printf ','
 		first=0
-		printf '{"id":"%s","name":"%s","file":"%s","enabled":%s,"controller":"%s","status":"%s"}' \
+		printf '{"id":"%s","name":"%s","file":"%s","enabled":%s,"controller":"%s","status":"%s","router":%s}' \
 			"$(json_str "$id")" "$(json_str "${name:-$id}")" "$(json_str "$f")" \
-			"$([ "$active" = false ] && echo false || echo true)" "$(json_str "$ctrl")" "$st"
+			"$([ "$active" = false ] && echo false || echo true)" "$(json_str "$ctrl")" "$st" "$routed"
 	done
 	printf ']\n'
 	rm -f "$status" "$dump"
 }
 
+# The router's choice: unset, none or an id. A value that is not an id counts as none,
+# as in the init script.
+router_choice() {
+	local v
+	v=$(uci_get identity)
+	case "$v" in
+		'') echo unset ;;
+		none) echo none ;;
+		*) if valid_id "$v"; then echo "$v"; else echo none; fi ;;
+	esac
+}
+
+# The tunneler's runtime file (Active flags, names) for the router's choice.
+runtime_file() {
+	local c
+	c=$(router_choice)
+	case "$c" in
+		unset|none) echo "$IDENT_DIR/config.json" ;;
+		*) echo "$STATE_ROOT/$c/config.json" ;;
+	esac
+}
+
+# The files the main tunneler loads.
 list_identities() {
-	local f
-	for f in "$IDENT_DIR"/*.json; do
-		[ -e "$f" ] && [ "$f" != "$RUNTIME" ] && echo "$f"
+	local f c
+	c=$(router_choice)
+	case "$c" in
+		none) ;;
+		unset)
+			for f in "$IDENT_DIR"/*.json; do
+				[ -e "$f" ] && [ "$f" != "$IDENT_DIR/config.json" ] && echo "$f"
+			done ;;
+		# Non-empty, as the init script requires: it does not start on an empty file.
+		*) [ -s "$IDENT_DIR/$c.json" ] && echo "$IDENT_DIR/$c.json" ;;
+	esac
+	return 0
+}
+
+# "." and ".." would make the state directory the parent; config and none are reserved.
+valid_id() { case "$1" in *[!A-Za-z0-9_.-]*|""|.|..|config|none) return 1 ;; esac; }
+
+# Loaded files that are not turned off.
+enabled_identities() {
+	local f rt
+	rt=$(runtime_file)
+	list_identities | while read -r f; do
+		[ "$(jsonfilter -i "$rt" -e "@.Identities[@.Identifier=\"$f\"].Active" 2>/dev/null)" = false ] || echo "$f"
 	done
 }
 
-valid_id() { case "$1" in *[!A-Za-z0-9_.-]*|""|config) return 1 ;; esac; }
+# The caches that hold the old identity's service names and addresses.
+cache_reset() {
+	rm -f "$SERVICE_NAMES" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" \
+		"$FABRIC_HOSTS" "$FABRIC_RESULT" "$AUTH_ALL"
+}
 
 # Why an enrollment failed, as one word. An unknown failure adds the tunneler's last line.
 enroll_failure() {
@@ -1991,41 +2069,104 @@ enroll_failure() {
 	esac
 }
 
+# The router's identity changes only when it has none yet (an empty list) or the user
+# chooses; with an unset choice and a list that does not say which one is in use, enrolling
+# would let the directory scan hand the new file to the router at the next restart.
 cmd_enroll() {
-	local jwt="$1" id out logf
+	local jwt="$1" id out logf pin='' selected=0
+	if [ -z "$(uci_get identity)" ]; then
+		if [ -z "$(list_identities)" ]; then
+			selected=1
+		else
+			# Pin the one in use, so the new file is not loaded by accident.
+			[ "$(enabled_identities | grep -c .)" = 1 ] || return 7
+			pin=$(basename "$(enabled_identities)" .json)
+			# A name the router cannot be pinned to would stop it at the next start.
+			valid_id "$pin" || return 7
+		fi
+	fi
+	# The option comes before the new file: a crash in between cannot leave an unset
+	# choice with two files in the directory.
+	[ -z "$pin" ] || { uci set "ziti.main.identity=$pin" && uci commit ziti || return 1; }
 	# The process id keeps two enrollments in the same second apart.
 	id="identity-$(date +%s)-$$"
 	out="$IDENT_DIR/$id.json"
 	logf=$(mktemp) || return 1
 	if ! "$ZET" enroll --jwt "$jwt" --identity "$out" >"$logf" 2>&1 || [ ! -s "$out" ]; then
 		rm -f "$out"
+		[ -z "$pin" ] || { uci -q delete ziti.main.identity; uci commit ziti; }
 		enroll_failure "$logf"
 		rm -f "$logf"
 		return 1
 	fi
 	rm -f "$logf"
 	chmod 0600 "$out"
-	# The tunneler reads the identity directory only when it starts.
-	"$INIT" restart >/dev/null 2>&1
+	# Until the tunneler loads it, the token's file name is the only readable name there is.
+	ident_name_save "$id" "${2:-}"
+	# The running tunneler still has the command line that scans the directory: it restarts
+	# with the pinned one, so a respawn cannot load the new file as well.
+	[ -z "$pin" ] || ! tunnel_running || "$INIT" restart >/dev/null 2>&1
+	if [ "$selected" = 1 ]; then
+		uci set "ziti.main.identity=$id" && uci commit ziti
+		# The tunneler reads its identity only when it starts.
+		"$INIT" restart >/dev/null 2>&1
+	fi
 	echo "$id"
+	[ "$selected" = 0 ] || echo selected
+}
+
+# Stop, forget the old identity's names, write the option, start: the tunnel is down while
+# the caches go, so no watchdog pass can merge the old names back. A tunnel the user had
+# stopped stays stopped.
+cmd_identity_choose() {
+	local want="$1" stopped=0
+	if [ "$want" != none ]; then
+		valid_id "$want" || return 2
+		[ -s "$IDENT_DIR/$want.json" ] || return 2
+	fi
+	[ "$(uci_get identity)" = "$want" ] && return 0
+	[ -e "$STOP_MARK" ] && stopped=1
+	"$INIT" stop >/dev/null 2>&1
+	# The file can go while the tunnel stops (a remove in another session).
+	if [ "$want" != none ] && [ ! -s "$IDENT_DIR/$want.json" ]; then
+		[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
+		return 2
+	fi
+	cache_reset
+	if ! { uci set "ziti.main.identity=$want" && uci commit ziti; }; then
+		# The option is unchanged: the old identity comes back.
+		[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
+		return 1
+	fi
+	[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
+	return 0
 }
 
 cmd_identity_set() {
-	local f on=f
+	local f on=f c
 	valid_id "$1" || return 2
 	f="$IDENT_DIR/$1.json"
 	[ -e "$f" ] || return 2
+	c=$(router_choice)
+	[ "$c" = unset ] || [ "$c" = "$1" ] || return 3
 	[ "$2" = 1 ] && on=t
 	bounded /dev/null "$(cfg_status_timeout)" "$ZET" on_off_identity -i "$f" -o "$on"
 }
 
 cmd_identity_remove() {
-	local f rc=0
+	local f rc=0 c
 	valid_id "$1" || return 2
 	f="$IDENT_DIR/$1.json"
 	[ -e "$f" ] || return 2
-	tunnel_running && { bounded /dev/null "$(cfg_status_timeout)" "$ZET" delete -i "$f" || rc=$?; }
-	rm -f "$f" "$f.bak"
+	c=$(router_choice)
+	[ "$c" = "$1" ] && return 4
+	# The tunneler knows no other file than the chosen one, and answers 'ziti context not
+	# found' for it; only the unset choice loads the whole directory.
+	if [ "$c" = unset ]; then
+		tunnel_running && { bounded /dev/null "$(cfg_status_timeout)" "$ZET" delete -i "$f" || rc=$?; }
+	fi
+	rm -f "$f" "$f.bak" "$f.tmp" "$IDENT_DIR/$1.name"
+	rm -rf "${STATE_ROOT:?}/$1"
 	# The file is gone for good, but a tunneler that hung and was killed may have kept the
 	# identity, and runs it until a restart. A plain failure (an identity it never loaded)
 	# needs none.
@@ -2195,10 +2336,11 @@ case "${1:-}" in
 	fabric-scan)     cmd_fabric_scan "${2:?input}" "${3:?generation}" "${4:-0}" ;;
 	probes)          cmd_probes "${2:-}" ;;
 	identities)      identities_json ;;
-	enroll)          cmd_enroll "${2:?jwt file}" ;;
+	enroll)          cmd_enroll "${2:?jwt file}" "${3:-}" ;;
+	identity-choose) cmd_identity_choose "${2:?id or none}" ;;
 	identity-set)    cmd_identity_set "${2:?id}" "${3:?0 or 1}" ;;
 	identity-remove) cmd_identity_remove "${2:?id}" ;;
 	setup)           cmd_setup ;;
 	uninstall)       cmd_uninstall ;;
-	*) echo "usage: ziti-boot-guard {watchdog|state|fabric-scan|probes|identities|enroll|identity-set|identity-remove|setup|uninstall}" >&2; exit 2 ;;
+	*) echo "usage: ziti-boot-guard {watchdog|state|fabric-scan|probes|identities|enroll|identity-choose|identity-set|identity-remove|setup|uninstall}" >&2; exit 2 ;;
 esac

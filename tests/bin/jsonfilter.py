@@ -1,6 +1,6 @@
 """Minimal jsonfilter for tests/guard.sh: the expression subset ziti-boot-guard uses.
 
-  jsonfilter.py -i FILE -e EXPR [-e EXPR ...]
+  jsonfilter.py [-i FILE] -e EXPR [-e EXPR ...]   (standard input without -i)
 
 EXPR: @ followed by .name, ["name"], [*] and [@.name=VALUE] steps, where name may be a
 dotted path (Permissions.Dial) and VALUE is "text", true, false or a number. Prints one
@@ -69,8 +69,11 @@ def main(argv):
             exprs.append(argv[i + 1])
         i += 2
     try:
-        with open(path) as f:
-            doc = json.load(f)
+        if path is None:
+            doc = json.load(sys.stdin)
+        else:
+            with open(path) as f:
+                doc = json.load(f)
     except (OSError, ValueError, TypeError):
         return 1
     found = False

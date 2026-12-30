@@ -20,7 +20,7 @@ function finish(promise) {
 			throw new Error(res.error.message || res.error.code);
 		window.setTimeout(function () { location.reload(); }, 750);
 	}).catch(function (e) {
-		ui.addNotification(null, E('p', {}, _('Failed: %s').format(e.message || e)), 'danger');
+		ui.addNotification(null, E('p', {}, [ _('Failed: %s').format(e.message || e) ]), 'danger');
 	});
 }
 
@@ -48,7 +48,7 @@ function stateLabel(state) {
 	case 'stopped':       return _('Stopped');
 	case 'crashed':       return _('Tunnel process exited; waiting for procd to restart it');
 	case 'unchecked':     return _('Not checked: the watchdog is off');
-	case 'no-identities': return _('No identities enrolled');
+	case 'no-identities': return _('No identity chosen or enrolled for the router');
 	case 'no-services':   return _('No services available; tunnel bypass enabled');
 	case 'no-internet':   return _('No internet connection');
 	case 'no-connection': return _('No connection to the controller or OpenZiti routers; tunnel bypass enabled');
@@ -74,6 +74,20 @@ function warningText(w) {
 	}
 }
 
+// The router's one identity, as chosen on the Identities page.
+function identityRow(ident) {
+	switch (ident.mode) {
+	case 'id':
+		return row(_('Identity'), (ident.name || ident.id) + (ident.missing ? ' ' + _('(file missing)') : ''),
+			ident.missing ? _('Choose the identity on the Identities page.') : null);
+	case 'none':
+		return row(_('Identity'), _('None'));
+	default:
+		return row(_('Identity'), _('Not chosen: every enabled identity is used'),
+			_('Choose the identity on the Identities page.'));
+	}
+}
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave:      null,
@@ -90,7 +104,7 @@ return view.extend({
 		function hosts(cls) {
 			return fabric.filter(function (h) { return h.class == cls; }).map(function (h) {
 				var text = h.name + ' (' + h.ip + (h.target && h.target != '-' && h.target != h.ip ? ' → ' + h.target : '') + ')';
-				return E('div', {}, text);
+				return E('div', {}, [ text ]);
 			});
 		}
 
@@ -106,7 +120,7 @@ return view.extend({
 			extra.push(row(_('Ziti hosts with unknown location'), unresolved,
 				_('The watchdog could not determine their location. If a host is in a source zone, add its address under Bypass the tunnel completely.')));
 		(Array.isArray(guard.warnings) ? guard.warnings : []).forEach(function (w) {
-			extra.push(E('div', { 'class': 'alert-message warning' }, warningText(String(w))));
+			extra.push(E('div', { 'class': 'alert-message warning' }, [ warningText(String(w)) ]));
 		});
 		if (guard.pending)
 			extra.push(E('div', { 'class': 'alert-message notice' },
@@ -118,6 +132,7 @@ return view.extend({
 				row(_('Service'), E('span', { 'class': data.running ? 'label success' : 'label warning' },
 					data.running ? _('running') : _('stopped'))),
 				row(_('State'), stateLabel(data.state)),
+				identityRow(data.identity || {}),
 				row(_('Version'), data.version || _('unknown')),
 				// The button names the action, as on the identities page.
 				row(_('Start at boot'), E('button', {

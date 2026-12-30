@@ -58,8 +58,7 @@ export ZITI_GUARD_SOURCE_ONLY
 
 # ---- mocks (after sourcing, so they replace the guard's own functions) ----
 IDENT_DIR="$T/identities"
-# shellcheck disable=SC2034  # read by the sourced guard
-RUNTIME="$IDENT_DIR/config.json"
+STATE_ROOT="$T/state"
 AUTH_ALL="$T/auth-all"
 mkdir -p "$IDENT_DIR"
 
@@ -311,6 +310,81 @@ for pair in debug:DEBUG:4 DEBUG:DEBUG:4 bogus:INFO:3 none:NONE:0; do
 		expect_contains "start_service $TEST_LEVEL: unknown value is logged" "$(cat "$LOGGER_OUT")" "unknown log_level 'bogus'"
 	fi
 done
+
+# ---- r36: the init script follows ziti.main.identity ----
+echo "r36: init script, the router's identity"
+# The real have_identity again (the loop above replaced it), and the constants the
+# sourcing resets.
+# shellcheck disable=SC1090
+. "$T/init-copy.sh" || { echo "cannot source the init script" >&2; exit 2; }
+IDENTITY_DIR="$T/init-identities"
+STATE_ROOT="$T/init-state"
+# shellcheck disable=SC2034
+STOP_MARK="$T/ziti-stopped"
+# shellcheck disable=SC2034
+START_MARK="$T/ziti-started"
+# shellcheck disable=SC2034
+RESOLV_DIR="$T/resolv"
+PROG="$T/prog-stub"
+TEST_LEVEL=INFO
+INIT_OPT="$T/init-opt"
+# The option as uci prints it; an unset option is an empty file and a failure.
+uci() {
+	[ -s "$INIT_OPT" ] || return 1
+	cat "$INIT_OPT"
+}
+mkdir -p "$IDENTITY_DIR"
+printf '{}\n' > "$IDENTITY_DIR/alpha.json"
+printf '{}\n' > "$IDENTITY_DIR/beta.json"
+printf '{}\n' > "$IDENTITY_DIR/config.json"
+CMD_TAIL="--dns-ip-range 198.18.0.1/16 --verbose 3"
+
+init_command() {
+	: > "$LOGGER_OUT"; : > "$PROCD_OUT"
+	start_service
+	grep '^command' "$PROCD_OUT"
+}
+
+: > "$INIT_OPT"
+expect_equal "init: option unset loads the directory" "$(init_command)" \
+	"command $PROG run --identity-dir $IDENTITY_DIR $CMD_TAIL"
+expect_no_file "init: option unset creates no state directory" "$STATE_ROOT"
+
+echo alpha > "$INIT_OPT"
+expect_equal "init: an id loads only that file" "$(init_command)" \
+	"command $PROG run --identity-dir $STATE_ROOT/alpha -i $IDENTITY_DIR/alpha.json $CMD_TAIL"
+expect_file "init: the state directory of the id is made" "$STATE_ROOT/alpha"
+expect_equal "init: state directory mode" "$(ls -ld "$STATE_ROOT/alpha" | cut -c1-10)" "drwx------"
+expect_equal "init: state root mode" "$(ls -ld "$STATE_ROOT" | cut -c1-10)" "drwx------"
+
+echo beta > "$INIT_OPT"
+expect_equal "init: another id has its own state directory" "$(init_command)" \
+	"command $PROG run --identity-dir $STATE_ROOT/beta -i $IDENTITY_DIR/beta.json $CMD_TAIL"
+
+echo none > "$INIT_OPT"
+expect_equal "init: none starts nothing" "$(init_command)" ""
+expect_contains "init: none is logged" "$(cat "$LOGGER_OUT")" "no identity chosen for the router; not starting"
+
+echo gone > "$INIT_OPT"
+expect_equal "init: a missing file starts nothing (no fallback to the directory)" "$(init_command)" ""
+expect_contains "init: a missing file is logged" "$(cat "$LOGGER_OUT")" "chosen identity gone not found under $IDENTITY_DIR; not starting"
+
+: > "$IDENTITY_DIR/empty.json"
+echo empty > "$INIT_OPT"
+expect_equal "init: an empty file starts nothing" "$(init_command)" ""
+
+for bad in '../alpha' 'config' 'a b' '..' 'a/b'; do
+	echo "$bad" > "$INIT_OPT"
+	expect_equal "init: invalid value '$bad' starts nothing" "$(init_command)" ""
+	expect_contains "init: invalid value '$bad' is logged" "$(cat "$LOGGER_OUT")" "bad identity option; not starting"
+done
+
+# A directory without a choice keeps working as before when it holds only config.json.
+rm -f "$IDENTITY_DIR"/alpha.json "$IDENTITY_DIR"/beta.json "$IDENTITY_DIR"/empty.json
+: > "$INIT_OPT"
+expect_equal "init: unset and no identity starts nothing" "$(init_command)" ""
+expect_contains "init: unset and no identity is logged" "$(cat "$LOGGER_OUT")" "no enrolled identities under $IDENTITY_DIR; not starting"
+unset -f uci
 
 # ---- fixes of r35: the guard's own functions again, the mocks above are dropped ----
 # The guard is sourced once more, so every function is the real one; each block below
@@ -623,6 +697,440 @@ rc=0; cmd_identity_remove dev || rc=$?
 expect_equal "identity-remove, delete ok: status" "$rc" 0
 expect_no_file "identity-remove, delete ok: file" "$IDENT_DIR/dev.json"
 expect_equal "identity-remove, delete ok: no restart" "$(cat "$T/r35-init.calls")" ""
+
+# ---- r36: one identity for the router ----
+# The guard once more with its own functions; each block mocks what it needs.
+echo "r36: router_choice, list_identities, list_controllers"
+# shellcheck disable=SC1090
+. "$GUARD" || { echo "cannot source the guard" >&2; exit 2; }
+IDENT_DIR="$T/r36-identities"
+STATE_ROOT="$T/r36-state"
+STOP_MARK="$T/r36.stop"
+START_MARK="$T/r36.start"
+STATE_FILE="$T/r36.state"
+SERVICE_NAMES="$T/r36.names"
+SERVICE_PREFIXES="$T/r36.prefixes"
+PROBE_POOL="$T/r36.pool"
+FABRIC_NAMES="$T/r36.fabric-names"
+FABRIC_HOSTS="$T/r36.fabric-hosts"
+FABRIC_RESULT="$T/r36.fabric-result"
+AUTH_ALL="$T/r36.auth-all"
+ZET="$T/r36-zet"
+INIT="$T/r36-init"
+mkdir -p "$IDENT_DIR"
+logger() { :; }
+log() { :; }
+
+# uci keeps the one option in a file; every call is logged, with the commit.
+OPT="$T/r36.opt"
+UCI_CALLS="$T/r36.uci"
+uci() {
+	echo "$*" >> "$UCI_CALLS"
+	case "$*" in
+		"-q get ziti.main.identity") [ -s "$OPT" ] && cat "$OPT"; return ;;
+		"set ziti.main.identity="*) [ -z "${UCI_FAIL:-}" ] || return 1; echo "${2#ziti.main.identity=}" > "$OPT" ;;
+		"-q delete ziti.main.identity") : > "$OPT" ;;
+	esac
+	return 0
+}
+set_option() { printf '%s' "$1" > "$OPT"; : > "$UCI_CALLS"; }
+reset_list() {
+	rm -rf "$IDENT_DIR" "$STATE_ROOT"
+	mkdir -p "$IDENT_DIR"
+}
+add_ctrl_identity() {
+	printf '{"ztAPI":"https://%s.example:1280","id":{}}\n' "$1" > "$IDENT_DIR/$1.json"
+}
+
+reset_list
+add_ctrl_identity alpha
+add_ctrl_identity beta
+printf '{"Identities":[]}\n' > "$IDENT_DIR/config.json"
+A="$IDENT_DIR/alpha.json"
+B="$IDENT_DIR/beta.json"
+
+for pair in "|unset" "none|none" "alpha|alpha" "../x|none" "config|none" "a b|none" "..|none"; do
+	set_option "${pair%|*}"
+	expect_equal "router_choice '${pair%|*}'" "$(router_choice)" "${pair#*|}"
+done
+
+set_option ""
+expect_equal "list_identities, unset: every file but config.json" "$(list_identities | tr '\n' ' ')" "$A $B "
+expect_equal "list_controllers, unset" "$(list_controllers | tr '\n' ' ')" "https://alpha.example:1280 https://beta.example:1280 "
+expect_equal "runtime_file, unset" "$(runtime_file)" "$IDENT_DIR/config.json"
+set_option "beta"
+expect_equal "list_identities, an id: that file only" "$(list_identities)" "$B"
+expect_equal "list_controllers, an id: its controller only" "$(list_controllers)" "https://beta.example:1280"
+expect_equal "runtime_file, an id" "$(runtime_file)" "$STATE_ROOT/beta/config.json"
+set_option "gone"
+expect_equal "list_identities, an id without a file" "$(list_identities)" ""
+set_option "none"
+expect_equal "list_identities, none" "$(list_identities)" ""
+expect_equal "list_controllers, none" "$(list_controllers)" ""
+
+# The guard state: a router that uses no identity idles in no-identities with files present.
+echo "r36: watchdog state with none"
+watchdog_state() {
+	rm -f "$STOP_MARK" "$STATE_FILE"
+	echo 1000 > "$START_MARK"
+	(
+		tunnel_running() { return 1; }
+		sync_pass() { return 0; }
+		sync_key() { echo k; }
+		# STOP is the watchdog loop's own flag.
+		# shellcheck disable=SC2034
+		sleep() { STOP=1; }
+		bypass_on() { :; }
+		bypass_off() { :; }
+		dns_sync() { :; }
+		fabric_stop() { :; }
+		cmd_watchdog
+		cat "$STATE_FILE"
+	)
+}
+set_option "none"
+expect_equal "none with identity files: state no-identities" "$(watchdog_state)" "no-identities"
+set_option ""
+# The tunnel is wanted and gone: the files count as identities.
+expect_equal "unset with identity files: state crashed" "$(watchdog_state)" "crashed"
+
+# valid_id
+echo "r36: valid_id"
+for bad in none config . .. '' '../x' 'a b' 'a/b'; do
+	rc=0; valid_id "$bad" || rc=$?
+	expect_equal "valid_id rejects '$bad'" "$rc" 1
+done
+for good in alpha a.b-c_1 identity-1700000000-42; do
+	rc=0; valid_id "$good" || rc=$?
+	expect_equal "valid_id accepts '$good'" "$rc" 0
+done
+
+# identities_json
+echo "r36: identities_json, router and unused"
+tunnel_running() { return 1; }
+cfg_status_timeout() { echo 1; }
+set_option ""
+out=$(identities_json)
+expect_contains "legacy: first file is the router's" "$out" '"id":"alpha","name":"alpha","file":"'"$A"'","enabled":true,"controller":"https://alpha.example:1280","status":"stopped","router":true'
+expect_contains "legacy: second file is the router's" "$out" '"id":"beta","name":"beta","file":"'"$B"'","enabled":true,"controller":"https://beta.example:1280","status":"stopped","router":true'
+set_option "beta"
+mkdir -p "$STATE_ROOT/beta"
+printf '{"Identities":[{"Identifier":"%s","Name":"Beta Net","Active":true}]}\n' "$B" > "$STATE_ROOT/beta/config.json"
+# The legacy runtime file must not leak into a chosen identity: alpha is off there.
+printf '{"Identities":[{"Identifier":"%s","Name":"Old","Active":false}]}\n' "$A" > "$IDENT_DIR/config.json"
+out=$(identities_json)
+expect_contains "chosen: the other file is unused" "$out" '"id":"alpha","name":"alpha","file":"'"$A"'","enabled":false,"controller":"https://alpha.example:1280","status":"unused","router":false'
+expect_contains "chosen: the chosen file is loaded, name from its state" "$out" '"id":"beta","name":"Beta Net","file":"'"$B"'","enabled":true,"controller":"https://beta.example:1280","status":"stopped","router":true'
+printf '{"Identities":[{"Identifier":"%s","Name":"%s","Active":false}]}\n' "$B" "$B" > "$STATE_ROOT/beta/config.json"
+rm -f "$IDENT_DIR/beta.name"
+out=$(identities_json)
+expect_contains "a name that is a path is replaced by the id; Active comes from the state dir" "$out" '"id":"beta","name":"beta","file":"'"$B"'","enabled":false,"controller":"https://beta.example:1280","status":"disabled","router":true'
+set_option "none"
+out=$(identities_json)
+expect_equal "none: every file is unused" "$(echo "$out" | grep -o '"status":"unused","router":false' | wc -l | tr -d ' ')" 2
+expect_missing "none: config.json is not listed" "$out" 'config'
+
+# The name of an identity the router does not load comes from the file next to it.
+set_option "beta"
+printf '{"Identities":[{"Identifier":"%s","Name":"Beta Net","Active":true}]}\n' "$B" > "$STATE_ROOT/beta/config.json"
+out=$(identities_json)
+expect_equal "names: a loaded name is kept" "$(cat "$IDENT_DIR/beta.name")" "Beta Net"
+set_option "none"
+out=$(identities_json)
+expect_contains "names: shown while unused" "$out" '"id":"beta","name":"Beta Net"'
+expect_contains "names: without a file the id is shown" "$out" '"id":"alpha","name":"alpha"'
+expect_no_file "names: an id is not kept as a name" "$IDENT_DIR/alpha.name"
+ident_name_save alpha "$(printf 'My \\ "phone"\n\tx')"
+out=$(identities_json)
+expect_contains "names: quotes stay valid JSON, control characters are dropped" "$out" '"name":"My \\ \"phone\"x"'
+ident_name_save alpha ""
+expect_equal "names: an empty name does not replace one" "$(cat "$IDENT_DIR/alpha.name")" 'My \ "phone"x'
+rm -f "$IDENT_DIR/alpha.name" "$IDENT_DIR/beta.name"
+
+# identity-choose and the caches
+echo "r36: cmd_identity_choose"
+cat > "$INIT" <<INITEND
+#!/bin/sh
+echo "\$1 cache=\$([ -e "$SERVICE_NAMES" ] && echo yes || echo no) auth=\$([ -e "$AUTH_ALL" ] && echo yes || echo no) option=\$(cat "$OPT")" >> "$T/r36-init.calls"
+INITEND
+chmod +x "$INIT"
+fill_caches() {
+	local f
+	for f in "$SERVICE_NAMES" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" "$FABRIC_HOSTS" "$FABRIC_RESULT" "$AUTH_ALL"; do
+		echo x > "$f"
+	done
+}
+caches_left() {
+	ls "$SERVICE_NAMES" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" "$FABRIC_HOSTS" "$FABRIC_RESULT" "$AUTH_ALL" 2>/dev/null | wc -l | tr -d ' '
+}
+
+set_option "alpha"
+fill_caches
+: > "$T/r36-init.calls"
+rc=0; cmd_identity_choose beta || rc=$?
+expect_equal "choose: status" "$rc" 0
+expect_equal "choose: the option is written" "$(cat "$OPT")" beta
+expect_contains "choose: the option is committed" "$(cat "$UCI_CALLS")" "commit ziti"
+# The order is stop, caches removed, option written, start.
+expect_equal "choose: stop sees the old option and the caches, start sees the new option and none" \
+	"$(cat "$T/r36-init.calls")" "stop cache=yes auth=yes option=alpha
+start cache=no auth=no option=beta"
+expect_equal "choose: every cache file is removed" "$(caches_left)" 0
+
+fill_caches
+: > "$T/r36-init.calls"
+: > "$UCI_CALLS"
+rc=0; cmd_identity_choose beta || rc=$?
+expect_equal "choose the same id: status" "$rc" 0
+expect_equal "choose the same id: nothing is written or restarted" "$(cat "$T/r36-init.calls")$(grep -c 'set ' "$UCI_CALLS")" "0"
+expect_equal "choose the same id: caches stay" "$(caches_left)" 8
+
+rc=0; cmd_identity_choose none || rc=$?
+expect_equal "choose none: status" "$rc" 0
+expect_equal "choose none: the option" "$(cat "$OPT")" none
+expect_equal "choose none: caches removed" "$(caches_left)" 0
+: > "$T/r36-init.calls"
+rc=0; cmd_identity_choose none || rc=$?
+expect_equal "choose none again: no-op" "$rc$(cat "$T/r36-init.calls")" 0
+
+: > "$T/r36-init.calls"
+for bad in gone ../x config '' 'a b'; do
+	rc=0; cmd_identity_choose "$bad" || rc=$?
+	expect_equal "choose '$bad': refused" "$rc" 2
+done
+expect_equal "choose, refused: option untouched" "$(cat "$OPT")" none
+expect_equal "choose, refused: the tunnel is not touched" "$(cat "$T/r36-init.calls")" ""
+
+# a tunnel the user stopped stays stopped
+set_option "alpha"
+: > "$T/r36-init.calls"
+touch "$STOP_MARK"
+rc=0; cmd_identity_choose beta || rc=$?
+rm -f "$STOP_MARK"
+expect_equal "choose, tunnel stopped by the user: option written, not started" "$rc$(cat "$OPT")$(sed 's/ .*//' "$T/r36-init.calls" | tr '\n' ' ')" "0betastop "
+
+# uci fails after the stop: the old identity is started again
+set_option "alpha"
+: > "$T/r36-init.calls"
+UCI_FAIL=1
+rc=0; cmd_identity_choose beta || rc=$?
+unset UCI_FAIL
+expect_equal "choose, uci fails: status 1, option kept, the tunnel started again" "$rc$(cat "$OPT")$(sed 's/ .*//' "$T/r36-init.calls" | tr '\n' ' ')" "1alphastop start "
+
+# the file goes while the tunnel stops
+set_option "alpha"
+cat > "$INIT" <<INITEND
+#!/bin/sh
+echo "\$1" >> "$T/r36-init.calls"
+[ "\$1" != stop ] || rm -f "$IDENT_DIR/beta.json"
+INITEND
+: > "$T/r36-init.calls"
+rc=0; cmd_identity_choose beta || rc=$?
+add_ctrl_identity beta
+expect_equal "choose, file removed meanwhile: 2, option kept, the tunnel started again" "$rc$(cat "$OPT")$(tr '\n' ' ' < "$T/r36-init.calls")" "2alphastop start "
+
+# an empty chosen file is not loaded, as in the init script
+: > "$IDENT_DIR/beta.json"
+set_option "beta"
+expect_equal "list_identities, chosen file is empty" "$(list_identities)" ""
+rc=0; cmd_identity_choose beta || rc=$?
+expect_equal "choose, empty file: refused" "$rc" 2
+add_ctrl_identity beta
+
+# a file name with a space or a glob still gives its controller
+set_option ""
+printf '{"ztAPI":"https://spaced.example:1280","id":{}}\n' > "$IDENT_DIR/my office.json"
+expect_contains "list_controllers, a file name with a space" "$(list_controllers)" "https://spaced.example:1280"
+rm -f "$IDENT_DIR/my office.json"
+set_option "none"
+
+# enroll
+echo "r36: cmd_enroll"
+cat > "$ZET" <<ZETEND
+#!/bin/sh
+echo "\$*" >> "$T/r36-zet.calls"
+echo "opt=\$(cat "$OPT")" >> "$T/r36-zet.opt"
+while [ "\$#" -gt 0 ]; do
+	[ "\$1" != --identity ] || { echo '{"ztAPI":"https://new.example:1280"}' > "\$2"; break; }
+	shift
+done
+exit 0
+ZETEND
+chmod +x "$ZET"
+printf '#!/bin/sh\necho "$1" >> "%s"\n' "$T/r36-init.calls" > "$INIT"
+tunnel_running() { return 0; }
+
+enroll_case() {
+	: > "$T/r36-init.calls"; : > "$T/r36-zet.calls"
+	rc=0; out=$(cmd_enroll /tmp/x.jwt ${ENROLL_NAME:+"$ENROLL_NAME"}) || rc=$?
+	files=$(find "$IDENT_DIR" -name 'identity-*' | grep -c .)
+}
+
+# unset, empty list: the first identity becomes the router's and the tunnel starts
+reset_list
+set_option ""
+enroll_case
+newid=$(echo "$out" | sed -n 1p)
+expect_equal "enroll, unset and empty: status" "$rc" 0
+expect_equal "enroll, unset and empty: second line" "$(echo "$out" | sed -n 2p)" selected
+expect_equal "enroll, unset and empty: the option is the new id" "$(cat "$OPT")" "$newid"
+expect_equal "enroll, unset and empty: restart" "$(cat "$T/r36-init.calls")" restart
+expect_file "enroll, unset and empty: the file" "$IDENT_DIR/$newid.json"
+
+expect_no_file "enroll, no name given: no name file" "$IDENT_DIR/$newid.name"
+reset_list
+set_option none
+ENROLL_NAME="office laptop"
+enroll_case
+ENROLL_NAME=
+newid=$(echo "$out" | sed -n 1p)
+expect_equal "enroll, a name: kept next to the file" "$(cat "$IDENT_DIR/$newid.name")" "office laptop"
+rc=0; cmd_identity_remove "$newid" || rc=$?
+expect_equal "enroll, a name: removal succeeds" "$rc" 0
+expect_no_file "enroll, a name: removed with the identity" "$IDENT_DIR/$newid.name"
+
+# a choice (id or none): written only
+for choice in alpha none; do
+	reset_list
+	add_ctrl_identity alpha
+	set_option "$choice"
+	enroll_case
+	expect_equal "enroll, choice $choice: status" "$rc" 0
+	expect_equal "enroll, choice $choice: only the id is printed" "$(echo "$out" | wc -l | tr -d ' ')" 1
+	expect_equal "enroll, choice $choice: the option is kept" "$(cat "$OPT")" "$choice"
+	expect_equal "enroll, choice $choice: no restart, no uci write" "$(cat "$T/r36-init.calls")$(grep -c 'set ' "$UCI_CALLS")" 0
+	expect_equal "enroll, choice $choice: one new file" "$files" 1
+done
+
+# unset, one enabled identity: it is pinned, the new file is not loaded
+reset_list
+add_ctrl_identity alpha
+add_ctrl_identity beta
+printf '{"Identities":[{"Identifier":"%s","Active":false}]}\n' "$IDENT_DIR/beta.json" > "$IDENT_DIR/config.json"
+set_option ""
+enroll_case
+expect_equal "enroll, unset and one enabled: status" "$rc" 0
+expect_equal "enroll, unset and one enabled: not selected" "$(echo "$out" | wc -l | tr -d ' ')" 1
+expect_equal "enroll, unset and one enabled: the enabled one is pinned" "$(cat "$OPT")" alpha
+expect_equal "enroll, unset and one enabled: the running tunneler restarts with the pinned command line" "$(cat "$T/r36-init.calls")" "restart"
+expect_equal "enroll, unset and one enabled: one new file" "$files" 1
+
+# the pin is written before the new file exists
+reset_list
+add_ctrl_identity alpha
+set_option ""
+: > "$T/r36-zet.opt"
+enroll_case
+expect_equal "enroll, pin: the option is set when the tunneler writes the file" "$(cat "$T/r36-zet.opt")" "opt=alpha"
+
+# a stopped tunnel is not started by the pin
+reset_list
+add_ctrl_identity alpha
+set_option ""
+tunnel_running() { return 1; }
+enroll_case
+tunnel_running() { return 0; }
+expect_equal "enroll, pin, tunnel not running: no restart" "$(cat "$T/r36-init.calls")" ""
+
+# the one enabled file has a name the router cannot be pinned to: refused before anything is written
+for odd in none 'my office' 'john@example.org'; do
+	reset_list
+	printf '{"ztAPI":"https://odd.example:1280","id":{}}\n' > "$IDENT_DIR/$odd.json"
+	set_option ""
+	enroll_case
+	expect_equal "enroll, unset and the only file is named '$odd': refused with 7" "$rc" 7
+	expect_equal "enroll, unset and the only file is named '$odd': nothing written" "$files$(cat "$OPT")$(cat "$T/r36-zet.calls")$(grep -c 'set ' "$UCI_CALLS")" 00
+done
+
+# unset, several enabled (or none): refused before anything is written
+for n in 2 0; do
+	reset_list
+	add_ctrl_identity alpha
+	add_ctrl_identity beta
+	if [ "$n" = 0 ]; then
+		printf '{"Identities":[{"Identifier":"%s","Active":false},{"Identifier":"%s","Active":false}]}\n' "$IDENT_DIR/alpha.json" "$IDENT_DIR/beta.json" > "$IDENT_DIR/config.json"
+	fi
+	set_option ""
+	enroll_case
+	expect_equal "enroll, unset and $n enabled: refused with 7" "$rc" 7
+	expect_equal "enroll, unset and $n enabled: no new file" "$files" 0
+	expect_equal "enroll, unset and $n enabled: the tunneler is not called" "$(cat "$T/r36-zet.calls")" ""
+	expect_equal "enroll, unset and $n enabled: option and tunnel untouched" "$(cat "$OPT")$(cat "$T/r36-init.calls")$(grep -c 'set ' "$UCI_CALLS")" 0
+done
+
+# a failed enrollment pins and selects nothing
+reset_list
+add_ctrl_identity alpha
+set_option ""
+printf '#!/bin/sh\nexit 1\n' > "$ZET"
+rc=0; out=$(cmd_enroll /tmp/x.jwt) || rc=$?
+expect_equal "enroll, failure: status" "$rc" 1
+expect_equal "enroll, failure: the pin is taken back, the option is unset again" "$(cat "$OPT")" ""
+
+# identity-set
+echo "r36: cmd_identity_set"
+cat > "$ZET" <<ZETEND
+#!/bin/sh
+echo "\$*" >> "$T/r36-zet.calls"
+exit 0
+ZETEND
+reset_list
+add_ctrl_identity alpha
+add_ctrl_identity beta
+: > "$T/r36-zet.calls"
+set_option "alpha"
+rc=0; cmd_identity_set beta 0 || rc=$?
+expect_equal "identity-set, not the router's file: 3" "$rc" 3
+rc=0; cmd_identity_set alpha 0 || rc=$?
+expect_equal "identity-set, the router's file: ok" "$rc" 0
+expect_equal "identity-set, the router's file: the tunneler is called for it only" "$(cat "$T/r36-zet.calls")" "on_off_identity -i $IDENT_DIR/alpha.json -o f"
+set_option "none"
+rc=0; cmd_identity_set alpha 1 || rc=$?
+expect_equal "identity-set, choice none: 3" "$rc" 3
+set_option ""
+rc=0; cmd_identity_set beta 1 || rc=$?
+expect_equal "identity-set, legacy: ok" "$rc" 0
+rc=0; cmd_identity_set gone 1 || rc=$?
+expect_equal "identity-set, no such file: 2" "$rc" 2
+
+# identity-remove
+echo "r36: cmd_identity_remove"
+prepare_remove() {
+	reset_list
+	add_ctrl_identity alpha
+	add_ctrl_identity beta
+	touch "$IDENT_DIR/beta.json.bak" "$IDENT_DIR/beta.json.tmp"
+	mkdir -p "$STATE_ROOT/beta" "$STATE_ROOT/alpha"
+	echo '{}' > "$STATE_ROOT/beta/config.json"
+	: > "$T/r36-init.calls"; : > "$T/r36-zet.calls"
+}
+prepare_remove
+set_option "beta"
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove the router's identity: 4" "$rc" 4
+expect_file "remove the router's identity: the file stays" "$IDENT_DIR/beta.json"
+expect_file "remove the router's identity: the state stays" "$STATE_ROOT/beta/config.json"
+for choice in alpha none; do
+	prepare_remove
+	set_option "$choice"
+	rc=0; cmd_identity_remove beta || rc=$?
+	expect_equal "remove, choice $choice: status" "$rc" 0
+	expect_no_file "remove, choice $choice: file" "$IDENT_DIR/beta.json"
+	expect_no_file "remove, choice $choice: .bak" "$IDENT_DIR/beta.json.bak"
+	expect_no_file "remove, choice $choice: .tmp" "$IDENT_DIR/beta.json.tmp"
+	expect_no_file "remove, choice $choice: state directory" "$STATE_ROOT/beta"
+	expect_file "remove, choice $choice: another identity's state stays" "$STATE_ROOT/alpha"
+	expect_equal "remove, choice $choice: no tunneler call, no restart" "$(cat "$T/r36-zet.calls")$(cat "$T/r36-init.calls")" ""
+done
+prepare_remove
+set_option ""
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove, legacy: status" "$rc" 0
+expect_no_file "remove, legacy: .tmp" "$IDENT_DIR/beta.json.tmp"
+expect_no_file "remove, legacy: file" "$IDENT_DIR/beta.json"
+expect_equal "remove, legacy: the tunneler deletes it" "$(cat "$T/r36-zet.calls")" "delete -i $IDENT_DIR/beta.json"
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove, no such file: 2" "$rc" 2
 
 # Names of the routing tables, comments on the nft chains.
 echo "routing table names, nft chain comments"

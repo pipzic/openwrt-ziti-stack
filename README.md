@@ -138,7 +138,7 @@ LuCI background jobs use the action name as their ID, so two browsers running th
 
 ## How it behaves
 
-The tunneler loads all enabled identities. Their service intercept configurations determine which traffic enters the tunnel. Enable or disable an identity under Services > OpenZiti > Identities.
+The tunneler loads one identity, the one chosen for the router (see [Which identity the router uses](#which-identity-the-router-uses)). Its service intercept configurations determine which traffic enters the tunnel. Under Services > OpenZiti > Identities you can turn that identity off and on.
 
 A service that should carry all IPv4 traffic must intercept `0.0.0.0/1` and `128.0.0.0/1`. An intercept of `0.0.0.0/0` does not work on a router: the tunneler cannot add a second default route.
 
@@ -288,6 +288,16 @@ DNS servers bound with `@interface` or `@source` are not used for fabric lookups
 >
 > The range is fixed and is not a setting. Do not use this package on a network that already uses `198.18.0.0/16`.
 
+### Which identity the router uses
+
+All enrolled identities live in one list (`/etc/ziti/identities/`) and are managed on the Identities page: enroll, remove, and choose. The router uses exactly one of them, or none. You choose it with the radio buttons on that page, or with `uci set ziti.main.identity=<id>` (`<id>` is the file name without `.json`) followed by `uci commit ziti` and a restart of the tunnel. **None** keeps all identities in the list and the tunnel does not run. Only your own choice changes it: enrolling a new identity never switches the router to it, except when the list was empty. A choice restarts the tunnel and drops connections for a few seconds.
+
+**Upgrade.** Nothing is changed for you. An installation without a choice (`identity` not set) keeps loading every enabled identity, as before, and the Identities page asks you to choose. With one enabled identity it is shown as the router's, and one click makes that permanent. If you enroll another identity before choosing, and exactly one identity is enabled, that one is chosen for you so that the new file is not loaded by accident. With several enabled identities enrolling is refused until you choose.
+
+**Why a delete can be refused.** The identity the router uses cannot be removed: choose another one, or None, first. Turning an identity on or off works only for the chosen one; the others are shown as "Not used".
+
+**State directory.** The tunneler keeps what it learns at run time (names, on/off) in `/etc/ziti/state/<id>/`, one directory per chosen identity, so a switch never lists the earlier identity. Removing an identity removes its directory.
+
 ### Settings
 
 Set these in the web interface under Services > OpenZiti > Settings, or with `uci` in `/etc/config/ziti`. The web interface folds the rarely changed ones into **Additional settings**. Changes apply without restarting the tunnel, except `bypass_table`, `bypass_priority` and `reply_mark`: a pending or saved allocation keeps its values until a reboot or successful uninstall and reallocation.
@@ -296,6 +306,7 @@ Rule and table ownership is recognised by their shape and records in `/var/run` 
 
 | Option | Default | Meaning |
 |---|---|---|
+| `identity` | not set | The identity the router uses: an id, `none`, or not set (every enabled identity, as before r36). Set it on the Identities page. Any other value counts as `none` |
 | `log_level` | `INFO` | Log detail level |
 | `source_zones` | `lan` | Firewall zones whose traffic may enter the tunnel |
 | `watchdog_enabled` | `1` | Check the tunnel and send traffic around it on failure |
@@ -416,6 +427,8 @@ CI runs these before it publishes anything. Every patch and every changed script
 - **Dependency pins** (`scripts/check-deps.sh`): in the build, right after the upstream configure step, every fetched source must be at its pinned commit and no other source may be present.
 - **Lifecycle test** (`scripts/test-in-rootfs.sh`, case `lifecycle`): inside an OpenWrt rootfs container, installs `ziti-edge-tunnel` and `luci-app-ziti` with their scripts, checks what the setup creates, then removes them and checks that the firewall and dhcp configuration, routing rules and tables, nft rules and package files are back as before. Identities and the `ziti` settings stay.
 - **Unit tests** (`tests/guard.sh`): run under `sh` and `dash` in the config job, and under BusyBox with OpenWrt's `jsonfilter` in the container. Run them locally with `sh tests/guard.sh` (needs `python3` for the `jsonfilter` stand-in in `tests/bin`).
+- **RPC tests** (`tests/rpcd.sh`): run under `sh` and `dash` in the config job. They run a copy of the LuCI backend against stubs: the router's choice in the status, the job `set_router_identity` with its errors, the mapping of the guard's exit codes to error codes, and the ACL.
+- **Identity test** (`scripts/test-in-rootfs.sh`, case `identity`): with the real tunneler under emulation, checks that one identity in its own state directory is loaded alone, that a switch-off survives a restart, and that the init script builds the right command line for each value of the choice.
 - **Release detection tests** (`tests/releases.sh`): run under `sh` and `dash` in the config job. They check `scripts/detect-releases.sh` against a fake download server (new, release candidate, partly published, known, older and several new releases, a network or listing error, HTTP 403/5xx and a server that ignores `Range`) and the feed layout check of the signing job and `scripts/add-releases.sh`. See [New OpenWrt releases](#new-openwrt-releases).
 
 | Change | Build guard | Binary or unit test |
@@ -432,6 +445,7 @@ CI runs these before it publishes anything. Every patch and every changed script
 | Fetched sources are pinned (`ZET_PIN_*`) | `scripts/check-deps.sh` after the configure step | the script is checked by shellcheck in CI |
 | Package install and removal leave the router as it was | | the `lifecycle` case of `scripts/test-in-rootfs.sh` |
 | Names for the routing tables, `bypass_gap`, the DNS retry, the identity changes bounded, the service-name cache (r35) | | `tests/guard.sh`, block "r35 fixes" |
+| One identity for the router, the choice, `identity-choose`, enroll and remove rules (r36) | | `tests/guard.sh`, blocks "r36"; `tests/rpcd.sh`; the `identity` case |
 | `ziti-boot-guard` reads the 1.22 dump (`Data.Dumps`) and the 1.18 dump (`Data[...]`) | | `tests/guard.sh`: both layouts, no identity, two identities |
 | Count of authenticated identities in a pretty-printed dump | | `tests/guard.sh`: two identities, one authenticated, none |
 | `checked_log_level` and `verbosity_for` in the init script | | `tests/guard.sh`: every level in both cases, an unknown or empty value, `NONE`; `start_service` and `reload_service` run with mocks (the checked level reaches `set_log_level` and `--verbose`) |
