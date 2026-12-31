@@ -2287,7 +2287,13 @@ cmd_setup() {
 		/etc/init.d/firewall reload >/dev/null 2>&1
 	fi
 	firewall_sync
-	dns_sync 0
+	# An upgrade leaves the tunnel running. While its resolver answers, the DNS stays as it is.
+	# The watchdog starts right after this and takes the resolver out if the tunnel fails.
+	if [ "$(dns_servers | head -n 1)" = "$DNS_IP" ] && resolver_answers; then
+		dns_sync 1
+	else
+		dns_sync 0
+	fi
 	fabric_dns_sync
 }
 

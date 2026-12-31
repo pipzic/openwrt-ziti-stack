@@ -573,6 +573,24 @@ dns_sync 1
 expect_no_file "dns_sync: the stamp goes when the state is right" "$DNS_RETRY"
 unset -f cut
 
+# G15b: the package runs setup on every upgrade, with the tunnel still running.
+echo "G15b: cmd_setup and the DNS"
+setup_dns() (
+	DNS_LIST="$1"
+	zone_exists() { return 0; }
+	firewall_sync() { :; }
+	fabric_dns_sync() { :; }
+	dns_sync() { echo "dns_sync $1"; }
+	resolver_answers() { return "$ANSWERS"; }
+	cmd_setup
+)
+ANSWERS=0
+expect_equal "setup: the resolver is in use and answers" "$(setup_dns '198.18.0.2 192.0.2.53')" "dns_sync 1"
+expect_equal "setup: a new installation" "$(setup_dns '192.0.2.53')" "dns_sync 0"
+expect_equal "setup: the resolver is not the first server" "$(setup_dns '192.0.2.53 198.18.0.2')" "dns_sync 0"
+ANSWERS=1
+expect_equal "setup: the resolver does not answer" "$(setup_dns '198.18.0.2 192.0.2.53')" "dns_sync 0"
+
 # G17: a leading zero in an octet is not accepted.
 echo "G17: valid_source"
 rc=0; valid_source 192.168.001.010/24 > /dev/null || rc=$?

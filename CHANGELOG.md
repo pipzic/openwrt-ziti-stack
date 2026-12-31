@@ -4,6 +4,12 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r40 - 2026-12-31
+
+### Fixed
+
+- **An update of the package no longer takes Ziti out of the router's DNS.** For up to half a minute the names of Ziti services did not work or led past the tunnel, and dnsmasq was restarted twice. The DNS now stays as it is while the tunnel works.
+
 ## 1.22.1-r39 - 2026-12-31
 
 ### Added
