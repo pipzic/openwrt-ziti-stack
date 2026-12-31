@@ -30,26 +30,40 @@ jobs:
       releases: ${{ steps.read.outputs.releases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Unit tests of the guard and the init script, and a lint of the shell code the
-      # package ships and tests. The tests need dash and python3 (the jsonfilter stand-in).
+      # Unit tests of the guard, the init script and the Wi-Fi package, and a lint of the shell code
+      # the packages ship and test. The tests need dash and python3 (the jsonfilter stand-in).
+      # tests/killswitch.sh is only linted here: it needs network namespaces and a rootfs, so it
+      # runs in the test job (scripts/test.sh, case killswitch).
       - name: Lint and unit-test the shell code
         run: |
           shellcheck -s dash -S warning packages/ziti-edge-tunnel/files/usr/libexec/ziti-boot-guard \
             tests/guard.sh tests/bin/jsonfilter scripts/test-binary.sh scripts/test-in-rootfs.sh \
             tests/releases.sh scripts/detect-releases.sh scripts/add-releases.sh scripts/check-deps.sh \
-            tests/rpcd.sh packages/luci-app-ziti/root/usr/libexec/rpcd/ziti
+            tests/rpcd.sh packages/luci-app-ziti/root/usr/libexec/rpcd/ziti \
+            tests/wifi.sh tests/rpcd-wifi.sh tests/killswitch.sh \
+            packages/luci-app-ziti-wifi/root/usr/libexec/ziti-wifi/ziti-wifi \
+            packages/luci-app-ziti-wifi/root/usr/libexec/ziti-wifi/keeper \
+            packages/luci-app-ziti-wifi/root/usr/libexec/rpcd/ziti_wifi \
+            packages/luci-app-ziti-wifi/root/etc/init.d/ziti-wifi \
+            packages/luci-app-ziti-wifi/root/etc/hotplug.d/net/90-ziti-wifi \
+            tests/bin/uci-mock
+          node --check packages/luci-app-ziti-wifi/htdocs/luci-static/resources/view/ziti/wifi.js
           sh tests/guard.sh
           dash tests/guard.sh
           sh tests/rpcd.sh
           dash tests/rpcd.sh
+          sh tests/wifi.sh
+          dash tests/wifi.sh
+          sh tests/rpcd-wifi.sh
+          dash tests/rpcd-wifi.sh
           sh tests/releases.sh
           dash tests/releases.sh
-      # The key's hash that install.sh and the README snippet check the download against must be
-      # the hash of the key in keys/; a drift breaks the install, or the README, unnoticed.
+      # The key's hash that install.sh and the snippet in docs/install-by-hand.md check the
+      # download against must be the hash of the key in keys/; a drift breaks either unnoticed.
       - name: Check the pinned key hash
         run: |
           hash="$(sha256sum keys/openwrt-ziti-stack.pem | cut -d ' ' -f 1)"
-          for file in install.sh README.md; do
+          for file in install.sh docs/install-by-hand.md; do
             grep -Fq "$hash" "$file" || { echo "$file does not hold the SHA-256 of keys/openwrt-ziti-stack.pem ($hash)" >&2; exit 1; }
           done
       - id: read
@@ -84,11 +98,18 @@ jobs:
           # shellcheck disable=SC2086 # the input is a list of release numbers; the script validates each
           sh scripts/add-releases.sh $NEW_RELEASES
       - run: docker build --platform linux/amd64 --tag openwrt-ziti-stack-builder .
+      # The SDK of a release never changes, and OpenWrt's server can take an hour to send it. The
+      # build checks a kept archive against the signed checksums, like a fresh one.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: sdk
+          key: sdk-${{ matrix.release }}
       - name: Build packages
         run: |
-          mkdir -p out
+          mkdir -p out sdk
           docker run --rm --platform linux/amd64 \
             --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD/out:/out" \
+            --env CACHE_DIR=/sdk --volume "$PWD/sdk:/sdk" \
             openwrt-ziti-stack-builder \
             /opt/openwrt-ziti-stack/scripts/build.sh "${{ matrix.release }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -162,7 +183,9 @@ jobs:
           name: feed
           path: feed
       # Install, signature and tamper tests, then scripts/test-binary.sh on the package from
-      # the feed (every patch, at run time) and tests/guard.sh under BusyBox.
+      # the feed (every patch, at run time), tests/guard.sh under BusyBox, the lifecycle of all
+      # three installable packages, and tests/killswitch.sh (the Wi-Fi network leaks nothing,
+      # in every state of the kill-switch table, with the real fw4 and dnsmasq).
       - run: scripts/test.sh "${{ matrix.release }}" feed
 
   deploy:

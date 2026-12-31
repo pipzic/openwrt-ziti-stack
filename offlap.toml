@@ -1,0 +1,54 @@
+# Builds and tests on another machine, with offlap (https://github.com/pipzic/offlap).
+name = "openwrt-ziti-stack"
+silence = "10m"
+
+# The unit tests: offlap run --on SERVER --wait 8m unit
+[tasks.unit]
+containerfile = "offlap/check.Containerfile"
+memory = "1G"
+run = "for t in guard rpcd rpcd-wifi releases wifi; do dash tests/$t.sh || exit 1; done"
+
+# The packages of one release into out/: offlap run --on SERVER --wait 8m build -- 25.12.7
+[tasks.build]
+containerfile = "Dockerfile"
+platform = "linux/amd64"
+memory = "7G"
+silence = "20m"  # the download of the SDK prints nothing
+keep = ["cache"]  # the SDK archive
+env = { BUILD_JOBS = "12" }
+run = 'CACHE_DIR="$PWD/cache" OUT_DIR="$PWD/out" bash scripts/build.sh'
+get = ["out/**"]
+
+# The same for x86/64, for tests in a virtual machine. These packages are never published.
+[tasks.build-x86]
+containerfile = "Dockerfile"
+platform = "linux/amd64"
+memory = "5G"
+silence = "20m"
+keep = ["cache"]
+env = { BUILD_JOBS = "12", BUILD_TARGET = "x86/64", BUILD_ARCH = "x86_64" }
+run = 'CACHE_DIR="$PWD/cache" OUT_DIR="$PWD/out" bash scripts/build.sh'
+get = ["out/**"]
+
+# A command in the OpenWrt rootfs: offlap run --on SERVER rootfs-arm -- sh tests/guard.sh
+[tasks.rootfs-arm]
+containerfile = "offlap/rootfs.Containerfile"
+build_args = { RELEASE = "25.12.7", ROOTFS = "armsr/armv8" }
+platform = "linux/arm64"
+memory = "1G"
+podman = [
+  "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--volume=/sys:/run/sys:ro", "--device=/dev/net/tun",
+  "--sysctl=net.ipv4.ip_forward=1", "--sysctl=net.ipv6.conf.all.forwarding=1", "--sysctl=net.ipv6.conf.all.disable_ipv6=0", "--sysctl=net.ipv6.conf.default.disable_ipv6=0",
+]
+run = ["env"]
+
+[tasks.rootfs-x86]
+containerfile = "offlap/rootfs.Containerfile"
+build_args = { RELEASE = "25.12.7", ROOTFS = "x86/64" }
+platform = "linux/amd64"
+memory = "1G"
+podman = [
+  "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--volume=/sys:/run/sys:ro", "--device=/dev/net/tun",
+  "--sysctl=net.ipv4.ip_forward=1", "--sysctl=net.ipv6.conf.all.forwarding=1", "--sysctl=net.ipv6.conf.all.disable_ipv6=0", "--sysctl=net.ipv6.conf.default.disable_ipv6=0",
+]
+run = ["env"]
