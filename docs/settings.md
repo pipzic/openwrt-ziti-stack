@@ -1,10 +1,10 @@
 # Settings
 
-Change them under **Services > OpenZiti > Settings**, or with `uci` in `/etc/config/ziti`. Rarely needed ones are under **Additional settings**. A change works at once and does not restart the tunnel. The exceptions are `bypass_table`, `bypass_priority` and `reply_mark`, which need a reboot.
+Change them under **Services > OpenZiti > Settings**, or with `uci` in `/etc/config/ziti`. Rarely needed ones are under **Additional settings**. A change works at once and does not restart the tunnel. There are two exceptions: another `identity` restarts the tunnel, and `bypass_table`, `bypass_priority` and `reply_mark` need a reboot.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `identity` | not set | The identity the router uses: an id, `none`, or not set (every enabled identity, as before r36). Set it on the Identities page. Any other value counts as `none` |
+| `identity` | not set | The identity the router uses: an id, `none`, or not set (every enabled identity, as before r36). Any other value counts as `none` |
 | `log_level` | `INFO` | Log detail level |
 | `source_zones` | `lan` | Firewall zones whose traffic may enter the tunnel |
 | `watchdog_enabled` | `1` | Check the tunnel and send traffic around it on failure |

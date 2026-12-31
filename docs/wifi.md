@@ -19,12 +19,12 @@ apk update
 apk add luci-app-ziti-wifi
 ```
 
-1. On the Identities page, choose the identity of the router first, if you have not done that yet.
-2. Open the **Wi-Fi** tab. Enter the name and the password.
-3. Choose the identity for the Wi-Fi. Nothing is chosen for you.
+1. On the Settings page, choose the identity of the router first, if you have not done that yet.
+2. Open the **Wi-Fi** tab and choose the identity for the Wi-Fi. Nothing is chosen for you.
+3. Enter the name and the password.
 4. Press **Create Wi-Fi**.
 
-The bands (2.4 and 5 GHz) and the security (WPA3, or WPA2 and WPA3 together) have good defaults. Under **Advanced** you can hide the name, let the devices see each other, limit their number, or set public DNS servers.
+The bands (2.4 and 5 GHz) and the encryption (WPA2 and WPA3 together) have good defaults. Under **Additional settings** you can hide the name, let the devices see each other, limit their number, or set other DNS servers.
 
 The network is closed before its name appears on the air, so there is no moment without protection. The tab then says in plain words whether the network works now.
 
@@ -52,7 +52,7 @@ A tunnel that hangs is noticed and restarted. If someone changed a part by hand,
 ## Turn off, change, delete
 
 - **Turn off** takes the network off the air and keeps its settings.
-- **Save** applies a changed name, password, identity or band.
+- **Save & Apply** applies a changed name, password, identity or band.
 - **Delete** removes the network and every part of the list below.
 - `apk del luci-app-ziti-wifi` does the same and removes the package.
 

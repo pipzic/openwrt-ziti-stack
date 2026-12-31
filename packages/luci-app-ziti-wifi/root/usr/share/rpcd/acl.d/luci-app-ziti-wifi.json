@@ -4,13 +4,12 @@
 		"read": {
 			"ubus": {
 				"ziti_wifi": [ "status", "config", "radios", "check", "job_status" ],
-				"ziti": [ "list_identities", "job_status" ]
+				"ziti": [ "list_identities" ]
 			}
 		},
 		"write": {
 			"ubus": {
-				"ziti_wifi": [ "apply", "set_identity", "set_enabled", "delete" ],
-				"ziti": [ "enroll", "set_router_identity" ]
+				"ziti_wifi": [ "apply", "set_identity", "set_enabled", "delete" ]
 			}
 		}
 	}

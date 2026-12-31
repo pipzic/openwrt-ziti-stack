@@ -46,12 +46,11 @@ chmod 600 /etc/ziti/identities/device.json
 rm /tmp/device.jwt
 uci set ziti.main.identity=device
 uci commit ziti
-/etc/init.d/ziti-edge-tunnel restart
 ```
 
 What the router may do is decided on the controller. A Dial policy lets the router and its LAN use a service. A Bind policy lets the router offer one.
 
-You can enroll several identities, but the router uses one of them: the one you select on the Identities page.
+You can enroll several identities, but the router uses one of them: the one you choose on the Settings page. The first one is chosen for you.
 
 ## What to expect
 
@@ -74,7 +73,7 @@ apk update
 apk add luci-app-ziti-wifi
 ```
 
-Open **Services > OpenZiti > Wi-Fi**, enter a name and a password, choose the identity, and press **Create Wi-Fi**. The tab then tells you whether the network works right now.
+Open **Services > OpenZiti > Wi-Fi**, choose the identity, enter a name and a password, and press **Create Wi-Fi**. The tab then tells you whether the network works right now.
 
 What opens depends on the identity:
 

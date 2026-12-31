@@ -47,7 +47,7 @@ jobs:
             packages/luci-app-ziti-wifi/root/etc/init.d/ziti-wifi \
             packages/luci-app-ziti-wifi/root/etc/hotplug.d/net/90-ziti-wifi \
             tests/bin/uci-mock
-          node --check packages/luci-app-ziti-wifi/htdocs/luci-static/resources/view/ziti/wifi.js
+          for page in $(find packages/luci-app-* -name '*.js'); do node --check "$page"; done
           sh tests/guard.sh
           dash tests/guard.sh
           sh tests/rpcd.sh

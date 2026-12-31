@@ -217,7 +217,7 @@ method_set_identity() {
 	id=$(printf '%s' "$args" | jsonfilter -e '@.id' 2>/dev/null)
 	en=$(printf '%s' "$args" | jsonfilter -e '@.enabled' 2>/dev/null)
 	{ [ "$en" = "true" ] || [ "$en" = "1" ]; } && on=1
-	# Under the job lock: not while the router's identity is being changed or removed.
+	# Under the job lock: not while an identity is being enrolled or removed.
 	job_lock || return
 	"$GUARD" identity-set "$id" "$on"
 	case $? in
@@ -227,34 +227,6 @@ method_set_identity() {
 		*) emit_error "set_failed" "cannot change identity; is the tunnel running?" ;;
 	esac
 	rm -rf "$JOB_DIR/lock"
-}
-
-# Choosing stops and starts the tunnel (about 10 s), so it is a job under the same lock
-# as enroll, remove and upgrade. The guard does the whole change.
-method_set_router_identity() {
-	local args id
-	args="$(cat)"
-	id=$(printf '%s' "$args" | jsonfilter -e '@.id' 2>/dev/null)
-	if [ "$id" != "none" ] && ! valid_id "$id"; then
-		emit_error "invalid_args" "identity id required, or none"
-		return
-	fi
-	if [ "$id" != "none" ] && [ ! -s "$IDENT_DIR/$id.json" ]; then
-		emit_error "not_found" "no such identity"
-		return
-	fi
-	job_lock || return
-	job_start set_router_identity do_set_router_identity "$id"
-}
-
-do_set_router_identity() {
-	"$GUARD" identity-choose "$1" >/dev/null 2>&1
-	case $? in
-		0) printf '{"ok":true,"id":"%s"}\n' "$1" ;;
-		2) emit_error "not_found" "no such identity" ;;
-		6) emit_error "choose_partial" "the router identity changed, but the Wi-Fi service did not follow" ;;
-		*) emit_error "choose_failed" "cannot change the router identity" ;;
-	esac
 }
 
 method_remove_identity() {
@@ -399,7 +371,6 @@ case "${1:-}" in
 	"enroll":           { "jwt": "", "name": "" },
 	"set_identity":     { "id": "", "enabled": false },
 	"remove_identity":  { "id": "" },
-	"set_router_identity": { "id": "" },
 	"service_action":   { "action": "" },
 	"set_autostart":    { "enabled": false },
 	"check_update":     { },
@@ -415,7 +386,6 @@ EOF
 			enroll)          method_enroll ;;
 			set_identity)    method_set_identity ;;
 			remove_identity) method_remove_identity ;;
-			set_router_identity) method_set_router_identity ;;
 			service_action)  method_service_action ;;
 			set_autostart)   method_set_autostart ;;
 			check_update)    method_check_update ;;

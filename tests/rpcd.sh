@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck shell=dash
 # Unit tests for the rpcd backend of luci-app-ziti: the router's choice in "status", which
-# process counts as running, the job method set_router_identity, the mapping of the guard's
+# process counts as running, the job lock, the mapping of the guard's
 # exit codes to error codes, and the upgrade's restart of the Wi-Fi service.
 #
 # Run it under POSIX sh or dash:  sh tests/rpcd.sh   dash tests/rpcd.sh
@@ -149,51 +149,15 @@ for bad in .. . config '../x' 'a b'; do
 	expect_equal "status, '$bad' counts as none" "$(identity_of)" "none  false "
 done
 
-# set_router_identity
-echo "rpcd: set_router_identity"
-: > "$GUARD_CALLS"
-out=$(call set_router_identity '{"id":"alpha"}')
-expect_contains "set_router_identity: a job starts" "$out" '"job":"set_router_identity"'
-out=$(job_result)
-expect_contains "set_router_identity: ok with the id" "$out" '"ok":true,"id":"alpha"'
-expect_equal "set_router_identity: the guard is called" "$(cat "$GUARD_CALLS")" "identity-choose alpha"
-: > "$GUARD_CALLS"
-call set_router_identity '{"id":"none"}' >/dev/null
-job_result >/dev/null
-expect_equal "set_router_identity: none goes to the guard" "$(cat "$GUARD_CALLS")" "identity-choose none"
-for bad in '' config '../x' '.'; do
-	: > "$GUARD_CALLS"
-	out=$(call set_router_identity "{\"id\":\"$bad\"}")
-	expect_equal "set_router_identity '$bad': invalid_args" "$(code_of "$out")" invalid_args
-	expect_equal "set_router_identity '$bad': the guard is not called" "$(cat "$GUARD_CALLS")" ""
-done
-out=$(call set_router_identity '{"id":"gone"}')
-expect_equal "set_router_identity, no file: not_found" "$(code_of "$out")" not_found
-# The job lock: a second call while one holds it is busy.
+# the job lock
+echo "rpcd: job lock"
 mkdir -p "$T/job/lock"
 echo $$ > "$T/job/lock/owner"
-out=$(call set_router_identity '{"id":"alpha"}')
-expect_equal "set_router_identity, lock held: busy" "$(code_of "$out")" busy
 out=$(call remove_identity '{"id":"alpha"}')
 expect_equal "remove_identity, lock held: busy" "$(code_of "$out")" busy
 out=$(call set_identity '{"id":"alpha","enabled":true}')
 expect_equal "set_identity, lock held: busy" "$(code_of "$out")" busy
 rm -rf "$T/job"
-set_rc 2
-call set_router_identity '{"id":"alpha"}' >/dev/null
-out=$(job_result)
-expect_contains "set_router_identity, guard 2: not_found" "$out" '"code":"not_found"'
-rm -rf "$T/job"
-set_rc 1
-call set_router_identity '{"id":"alpha"}' >/dev/null
-expect_contains "set_router_identity, guard 1: choose_failed" "$(job_result)" '"code":"choose_failed"'
-rm -rf "$T/job"
-set_rc 6
-call set_router_identity '{"id":"alpha"}' >/dev/null
-out=$(job_result)
-expect_contains "set_router_identity, guard 6: choose_partial, the Wi-Fi did not follow" "$out" '"code":"choose_partial","message":"the router identity changed, but the Wi-Fi service did not follow"'
-rm -rf "$T/job"
-set_rc 0
 
 # exit codes of remove and set
 echo "rpcd: guard exit codes"
@@ -256,10 +220,10 @@ expect_contains "upgrade, no Wi-Fi package: ok" "$out" '"ok":true'
 expect_equal "upgrade, no Wi-Fi package: only the main service" "$(tr '\n' ';' < "$T/init.calls")" "main restart;"
 rm -rf "$T/job"
 
-# the method list and the ACL
+# The choice of the router's identity is an ordinary setting: no method of its own.
 echo "rpcd: list and ACL"
-expect_contains "list: set_router_identity" "$(sh "$T/rpcd" list)" '"set_router_identity"'
-expect_contains "acl: set_router_identity is a write method" "$(cat "$ACL")" '"set_identity", "remove_identity", "set_router_identity"'
+expect_equal "list: no set_router_identity" "$(sh "$T/rpcd" list | grep -c set_router_identity)" 0
+expect_equal "acl: no set_router_identity" "$(grep -c set_router_identity "$ACL")" 0
 
 echo "rpcd.sh: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

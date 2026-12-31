@@ -7,6 +7,7 @@
 'require ui';
 'require dom';
 'require tools.widgets as widgets';
+'require ziti.common as common';
 
 var callCheck = rpc.declare({
 	object: 'ziti', method: 'check_update', expect: { }
@@ -17,23 +18,9 @@ var callUpgrade = rpc.declare({
 var callJob = rpc.declare({
 	object: 'ziti', method: 'job_status', expect: { }
 });
-
-// Long operations run in the background on the router. This waits for their answer.
-function runJob(start) {
-	return start.then(function (res) {
-		if (!res || res.error || !res.job)
-			return res;
-		return (function poll() {
-			return new Promise(function (resolve) { window.setTimeout(resolve, 2000); }).then(function () {
-				return callJob();
-			}).then(function (st) {
-				if (st && st.running)
-					return poll();
-				return (st && st.job == res.job && st.result) || { error: { code: 'lost', message: '' } };
-			});
-		})();
-	});
-}
+var callIdentities = rpc.declare({
+	object: 'ziti', method: 'list_identities', expect: { }
+});
 
 function updateError(err) {
 	switch (err.code) {
@@ -45,38 +32,19 @@ function updateError(err) {
 	}
 }
 
-// Headings of the page stand out from the settings around them.
-var HEADING_STYLE = 'color:var(--primary-color-high);border-bottom:1px solid var(--primary-color-high);padding-bottom:.25em';
-
-var Heading = form.DummyValue.extend({
-	render: function () {
-		return E('h4', { 'style': HEADING_STYLE + ';margin:1.5em 0 .75em' }, this.title);
-	}
-});
-
-// A section folded into a list that opens by click. Folding stores nothing.
-var CollapsedSection = form.NamedSection.extend({
-	render: function () {
-		var summary = this.summary, open = this.open;
-		return this.super('render', arguments).then(function (node) {
-			return E('details', open ? { 'open': 'open' } : {}, [
-				E('summary', { 'style': 'cursor:pointer;font-weight:bold;margin:1em 0;color:var(--primary-color-high)' }, summary),
-				node
-			]);
-		});
-	}
-});
-
 return view.extend({
 	load: function () {
-		return uci.load('ziti');
+		return Promise.all([
+			callIdentities().catch(function () { return {}; }),
+			uci.load('ziti')
+		]);
 	},
 
-	render: function () {
+	render: function (loaded) {
 		var m, s, o;
 
 		m = new form.Map('ziti', _('OpenZiti Settings'),
-			_('Changes apply without restarting the tunnel.'));
+			_('Changes apply without restarting the tunnel. Only another router identity restarts it.'));
 
 		// A display switch for one setting. Nothing is stored for the switch itself:
 		// the field exists only while it is ticked, and unticking removes the value.
@@ -112,6 +80,24 @@ return view.extend({
 
 		s = m.section(form.NamedSection, 'main', 'ziti', _('Main settings'));
 		s.anonymous = true;
+
+		// The watchdog applies a new choice. While none is made, the router uses every enabled
+		// identity; the list offers that state only until a choice is made.
+		var chosen = uci.get('ziti', 'main', 'identity'), ids = (loaded[0] || {}).identities;
+		o = s.option(form.ListValue, 'identity', _('Router identity'), !Array.isArray(ids) ?
+			_('Cannot read the list of identities. Reload the page.') :
+			_('The identity the router uses. Another choice restarts the tunnel, and connections drop for a few seconds.') +
+			(chosen ? '' : ' ' + _('Not chosen: the router uses every enabled identity.')));
+		if (!chosen) {
+			o.optional = true;
+			o.placeholder = _('Not chosen');
+		}
+		(ids || []).forEach(function (it) {
+			o.value(it.id, it.name);
+		});
+		if (chosen && chosen != 'none' && (o.keylist || []).indexOf(chosen) < 0)
+			o.value(chosen, ids ? _('%s (not in the list)').format(chosen) : chosen);
+		o.value('none', _('None (the router does not use Ziti)'));
 
 		o = s.option(form.ListValue, 'log_level', _('Log level'),
 			_('Log detail level. Info is recommended for normal use. Default: Info.'));
@@ -231,18 +217,19 @@ return view.extend({
 		];
 
 		// The list stays open while something in it is overridden, so a change is never hidden.
-		var as = m.section(CollapsedSection, 'main', 'ziti');
+		var as = m.section(common.CollapsedSection, 'main', 'ziti');
 		as.anonymous = true;
 		as.summary = _('Additional settings');
 		as.open = groups.some(function (g) {
 			return g[1].some(function (a) { return uci.get('ziti', 'main', a[0]) != null; });
 		});
 		groups.forEach(function (g, i) {
-			as.option(Heading, '_heading_' + i, g[0]);
+			as.option(common.Heading, '_heading_' + i, g[0]);
 			g[1].forEach(function (a) { override(as, a[0], a[1], a[2], a[3]); });
 		});
 
-		var readonly = (L.hasViewPermission() === false);
+		// Not false: LuCI writes any value but null into the page, and "false" disables too.
+		var readonly = (L.hasViewPermission() === false) || null;
 		var results = E('div', {},
 			[ E('em', {}, _('Click "Check for updates" to query the signed feed.')) ]);
 
@@ -251,7 +238,7 @@ return view.extend({
 				return;
 			ui.showModal(_('Upgrading'), [ E('p', { 'class': 'spinning' },
 				_('Verifying the feed signature, installing and restarting the tunnel...')) ]);
-			return runJob(callUpgrade()).then(function (res) {
+			return common.runJob(callUpgrade(), callJob).then(function (res) {
 				ui.hideModal();
 				if (res && res.error)
 					return ui.addNotification(null, E('p', {}, _('Upgrade failed:') + ' ' + updateError(res.error)), 'danger');
@@ -266,7 +253,7 @@ return view.extend({
 		function doCheck() {
 			ui.showModal(_('Checking'), [ E('p', { 'class': 'spinning' },
 				_('Refreshing the feed and verifying its signature...')) ]);
-			return runJob(callCheck()).then(function (r) {
+			return common.runJob(callCheck(), callJob).then(function (r) {
 				ui.hideModal();
 				r = r || {};
 				if (r.error) {
@@ -305,7 +292,7 @@ return view.extend({
 
 		return m.render().then(function (mapEl) {
 			return E([], [
-				E('style', {}, '#view h3 { ' + HEADING_STYLE + ' }'),
+				common.headings(),
 				mapEl,
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Updates')),

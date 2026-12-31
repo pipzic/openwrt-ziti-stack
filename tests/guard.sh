@@ -55,6 +55,7 @@ ZITI_GUARD_SOURCE_ONLY=1
 export ZITI_GUARD_SOURCE_ONLY
 # shellcheck disable=SC1090
 . "$GUARD" || { echo "cannot source the guard" >&2; exit 2; }
+IDENT_MARK="$T/identity-mark"
 
 # ---- mocks (after sourcing, so they replace the guard's own functions) ----
 IDENT_DIR="$T/identities"
@@ -392,6 +393,7 @@ unset -f uci
 echo "r35 fixes"
 # shellcheck disable=SC1090
 . "$GUARD" || { echo "cannot source the guard" >&2; exit 2; }
+IDENT_MARK="$T/identity-mark"
 IDENT_DIR="$T/r35-identities"
 mkdir -p "$IDENT_DIR"
 STOP_MARK="$T/r35.stop"
@@ -703,6 +705,7 @@ expect_equal "identity-remove, delete ok: no restart" "$(cat "$T/r35-init.calls"
 echo "r36: router_choice, list_identities, list_controllers"
 # shellcheck disable=SC1090
 . "$GUARD" || { echo "cannot source the guard" >&2; exit 2; }
+IDENT_MARK="$T/identity-mark"
 IDENT_DIR="$T/r36-identities"
 STATE_ROOT="$T/r36-state"
 STOP_MARK="$T/r36.stop"
@@ -847,11 +850,14 @@ ident_name_save alpha ""
 expect_equal "names: an empty name does not replace one" "$(cat "$IDENT_DIR/alpha.name")" 'My \ "phone"x'
 rm -f "$IDENT_DIR/alpha.name" "$IDENT_DIR/beta.name"
 
-# identity-choose and the caches
-echo "r36: cmd_identity_choose"
+# The router's choice: identity-choose writes it, the watchdog applies it.
+echo "r38: identity_follow and cmd_identity_choose"
+IDENT_MARK="$T/r38.identity"
 cat > "$INIT" <<INITEND
 #!/bin/sh
-echo "\$1 cache=\$([ -e "$SERVICE_NAMES" ] && echo yes || echo no) auth=\$([ -e "$AUTH_ALL" ] && echo yes || echo no) option=\$(cat "$OPT")" >> "$T/r36-init.calls"
+echo "\$1 cache=\$([ -e "$SERVICE_NAMES" ] && echo yes || echo no) auth=\$([ -e "$AUTH_ALL" ] && echo yes || echo no) mark=\$(cat "$IDENT_MARK")" >> "$T/r36-init.calls"
+[ "\$1" != stop ] || touch "$STOP_MARK"
+[ "\$1" != start ] || rm -f "$STOP_MARK"
 INITEND
 chmod +x "$INIT"
 fill_caches() {
@@ -863,71 +869,96 @@ fill_caches() {
 caches_left() {
 	ls "$SERVICE_NAMES" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" "$FABRIC_HOSTS" "$FABRIC_RESULT" "$AUTH_ALL" 2>/dev/null | wc -l | tr -d ' '
 }
+init_calls() { sed 's/ .*//' "$T/r36-init.calls" | tr '\n' ' '; }
+# follow_start <option>: the services run with this choice.
+follow_start() {
+	set_option "$1"
+	rm -f "$IDENT_MARK" "$STOP_MARK"
+	echo 1000 > "$START_MARK"
+	identity_follow
+	: > "$T/r36-init.calls"
+}
 
-set_option "alpha"
 fill_caches
+for pair in "alpha|alpha" "none|none" "|unset" "../x|none"; do
+	follow_start "${pair%|*}"
+	expect_equal "follow, the first pass with '${pair%|*}': only noted" "$(cat "$IDENT_MARK")$(init_calls)$(caches_left)" "${pair#*|}8"
+	identity_follow
+	expect_equal "follow, nothing changed with '${pair%|*}': nothing happens" "$(cat "$IDENT_MARK")$(init_calls)$(caches_left)" "${pair#*|}8"
+done
+
+follow_start alpha
+set_option beta
+identity_follow
+# The caches go between the stop and the start, and the mark is written last: a watchdog
+# that was killed in between does the change again.
+expect_equal "follow, a new id: stop with the caches, start without them" "$(cat "$T/r36-init.calls")" \
+	"stop cache=yes auth=yes mark=alpha
+start cache=no auth=no mark=alpha"
+expect_equal "follow, a new id: noted, every cache file removed" "$(cat "$IDENT_MARK")$(caches_left)" beta0
+set_option ""
+identity_follow
+expect_equal "follow, the option taken away: the tunnel restarts" "$(cat "$IDENT_MARK")" unset
+
+# a tunnel the user stopped, or that never ran, is not started
+fill_caches
+follow_start alpha
+touch "$STOP_MARK"
+set_option beta
+identity_follow
+expect_equal "follow, stopped by the user: not started, caches removed" "$(init_calls)$(cat "$IDENT_MARK")$(caches_left)" "stop beta0"
+follow_start alpha
+rm -f "$START_MARK"
+set_option beta
+identity_follow
+expect_equal "follow, never started: not started" "$(init_calls)$(cat "$IDENT_MARK")" "stop beta"
+follow_start alpha
+set_option beta
+( cache_reset() { exit 1; }; identity_follow )
+expect_equal "follow, killed after the stop: the change is still open" "$(init_calls)$(cat "$IDENT_MARK")" "stop alpha"
+identity_follow
+expect_equal "follow, the next pass finishes it and starts the tunnel" "$(init_calls)$(cat "$IDENT_MARK")" "stop stop start beta"
+touch "$STOP_MARK"
+set_option alpha
 : > "$T/r36-init.calls"
+identity_follow
+expect_equal "follow, stopped by the user after that: not started" "$(init_calls)$(cat "$IDENT_MARK")" "stop alpha"
+
+# the state while the watchdog has not applied the change yet
+follow_start alpha
+echo healthy > "$STATE_FILE"
+expect_equal "state, the choice is applied" "$(in_grace() { return 1; }; current_state)" healthy
+set_option beta
+expect_equal "state, the choice waits for the watchdog" "$(in_grace() { return 1; }; current_state)" starting
+rm -f "$IDENT_MARK"
+expect_equal "state, no mark yet" "$(in_grace() { return 1; }; current_state)" healthy
+
+# identity-choose: writes, then waits for the watchdog, which here runs inside the wait
+sleep() { identity_follow; }
+follow_start alpha
 rc=0; cmd_identity_choose beta || rc=$?
-expect_equal "choose: status" "$rc" 0
-expect_equal "choose: the option is written" "$(cat "$OPT")" beta
+expect_equal "choose: status, option, mark" "$rc$(cat "$OPT")$(cat "$IDENT_MARK")" "0betabeta"
 expect_contains "choose: the option is committed" "$(cat "$UCI_CALLS")" "commit ziti"
-# The order is stop, caches removed, option written, start.
-expect_equal "choose: stop sees the old option and the caches, start sees the new option and none" \
-	"$(cat "$T/r36-init.calls")" "stop cache=yes auth=yes option=alpha
-start cache=no auth=no option=beta"
-expect_equal "choose: every cache file is removed" "$(caches_left)" 0
-
-fill_caches
-: > "$T/r36-init.calls"
-: > "$UCI_CALLS"
+expect_equal "choose: the watchdog restarts the tunnel" "$(init_calls)" "stop start "
+: > "$T/r36-init.calls"; : > "$UCI_CALLS"
 rc=0; cmd_identity_choose beta || rc=$?
-expect_equal "choose the same id: status" "$rc" 0
-expect_equal "choose the same id: nothing is written or restarted" "$(cat "$T/r36-init.calls")$(grep -c 'set ' "$UCI_CALLS")" "0"
-expect_equal "choose the same id: caches stay" "$(caches_left)" 8
-
+expect_equal "choose the same id: nothing is written or restarted" "$rc$(init_calls)$(grep -c 'set ' "$UCI_CALLS")" 00
 rc=0; cmd_identity_choose none || rc=$?
-expect_equal "choose none: status" "$rc" 0
-expect_equal "choose none: the option" "$(cat "$OPT")" none
-expect_equal "choose none: caches removed" "$(caches_left)" 0
-: > "$T/r36-init.calls"
-rc=0; cmd_identity_choose none || rc=$?
-expect_equal "choose none again: no-op" "$rc$(cat "$T/r36-init.calls")" 0
-
+expect_equal "choose none" "$rc$(cat "$OPT")$(cat "$IDENT_MARK")" "0nonenone"
 : > "$T/r36-init.calls"
 for bad in gone ../x config '' 'a b'; do
 	rc=0; cmd_identity_choose "$bad" || rc=$?
-	expect_equal "choose '$bad': refused" "$rc" 2
+	expect_equal "choose '$bad': refused, nothing touched" "$rc$(cat "$OPT")$(init_calls)" "2none"
 done
-expect_equal "choose, refused: option untouched" "$(cat "$OPT")" none
-expect_equal "choose, refused: the tunnel is not touched" "$(cat "$T/r36-init.calls")" ""
-
-# a tunnel the user stopped stays stopped
-set_option "alpha"
-: > "$T/r36-init.calls"
-touch "$STOP_MARK"
-rc=0; cmd_identity_choose beta || rc=$?
-rm -f "$STOP_MARK"
-expect_equal "choose, tunnel stopped by the user: option written, not started" "$rc$(cat "$OPT")$(sed 's/ .*//' "$T/r36-init.calls" | tr '\n' ' ')" "0betastop "
-
-# uci fails after the stop: the old identity is started again
-set_option "alpha"
-: > "$T/r36-init.calls"
+follow_start alpha
 UCI_FAIL=1
 rc=0; cmd_identity_choose beta || rc=$?
 unset UCI_FAIL
-expect_equal "choose, uci fails: status 1, option kept, the tunnel started again" "$rc$(cat "$OPT")$(sed 's/ .*//' "$T/r36-init.calls" | tr '\n' ' ')" "1alphastop start "
-
-# the file goes while the tunnel stops
-set_option "alpha"
-cat > "$INIT" <<INITEND
-#!/bin/sh
-echo "\$1" >> "$T/r36-init.calls"
-[ "\$1" != stop ] || rm -f "$IDENT_DIR/beta.json"
-INITEND
-: > "$T/r36-init.calls"
+expect_equal "choose, uci fails: 1, nothing touched" "$rc$(cat "$OPT")$(init_calls)" "1alpha"
+sleep() { :; }
 rc=0; cmd_identity_choose beta || rc=$?
-add_ctrl_identity beta
-expect_equal "choose, file removed meanwhile: 2, option kept, the tunnel started again" "$rc$(cat "$OPT")$(tr '\n' ' ' < "$T/r36-init.calls")" "2alphastop start "
+expect_equal "choose, the watchdog does not run: 6, the option is written" "$rc$(cat "$OPT")$(init_calls)" "6beta"
+sleep() { identity_follow; }
 
 # an empty chosen file is not loaded, as in the init script
 : > "$IDENT_DIR/beta.json"
@@ -961,9 +992,12 @@ printf '#!/bin/sh\necho "$1" >> "%s"\n' "$T/r36-init.calls" > "$INIT"
 tunnel_running() { return 0; }
 
 enroll_case() {
+	rm -f "$IDENT_MARK" "$STOP_MARK"
+	echo 1000 > "$START_MARK"
+	identity_follow
 	: > "$T/r36-init.calls"; : > "$T/r36-zet.calls"
 	rc=0; out=$(cmd_enroll /tmp/x.jwt ${ENROLL_NAME:+"$ENROLL_NAME"}) || rc=$?
-	files=$(find "$IDENT_DIR" -name 'identity-*' | grep -c .)
+	files=$(find "$IDENT_DIR" -name '*identity-*' | grep -c .)
 }
 
 # unset, empty list: the first identity becomes the router's and the tunnel starts
@@ -974,7 +1008,7 @@ newid=$(echo "$out" | sed -n 1p)
 expect_equal "enroll, unset and empty: status" "$rc" 0
 expect_equal "enroll, unset and empty: second line" "$(echo "$out" | sed -n 2p)" selected
 expect_equal "enroll, unset and empty: the option is the new id" "$(cat "$OPT")" "$newid"
-expect_equal "enroll, unset and empty: restart" "$(cat "$T/r36-init.calls")" restart
+expect_equal "enroll, unset and empty: the watchdog starts the tunnel" "$(tr '\n' ' ' < "$T/r36-init.calls")" "stop start "
 expect_file "enroll, unset and empty: the file" "$IDENT_DIR/$newid.json"
 
 expect_no_file "enroll, no name given: no name file" "$IDENT_DIR/$newid.name"
@@ -1012,25 +1046,32 @@ enroll_case
 expect_equal "enroll, unset and one enabled: status" "$rc" 0
 expect_equal "enroll, unset and one enabled: not selected" "$(echo "$out" | wc -l | tr -d ' ')" 1
 expect_equal "enroll, unset and one enabled: the enabled one is pinned" "$(cat "$OPT")" alpha
-expect_equal "enroll, unset and one enabled: the running tunneler restarts with the pinned command line" "$(cat "$T/r36-init.calls")" "restart"
+expect_equal "enroll, unset and one enabled: the running tunneler restarts with the pinned command line" "$(tr '\n' ' ' < "$T/r36-init.calls")" "stop start "
 expect_equal "enroll, unset and one enabled: one new file" "$files" 1
 
-# the pin is written before the new file exists
+# the pinned tunneler runs before the new file is in the list
 reset_list
 add_ctrl_identity alpha
 set_option ""
-: > "$T/r36-zet.opt"
+printf '#!/bin/sh\necho "$1 $(ls "%s" | tr "\\n" " ")" >> "%s"\n' "$IDENT_DIR" "$T/r36-init.calls" > "$INIT"
 enroll_case
-expect_equal "enroll, pin: the option is set when the tunneler writes the file" "$(cat "$T/r36-zet.opt")" "opt=alpha"
+printf '#!/bin/sh\necho "$1" >> "%s"\n' "$T/r36-init.calls" > "$INIT"
+expect_equal "enroll, pin: the list has no new file while the tunnel restarts" "$(cat "$T/r36-init.calls")" "stop alpha.json 
+start alpha.json "
+expect_equal "enroll, pin: then it is there" "$files" 1
 
 # a stopped tunnel is not started by the pin
 reset_list
 add_ctrl_identity alpha
 set_option ""
-tunnel_running() { return 1; }
-enroll_case
-tunnel_running() { return 0; }
-expect_equal "enroll, pin, tunnel not running: no restart" "$(cat "$T/r36-init.calls")" ""
+enroll_case_stopped() {
+	rm -f "$IDENT_MARK"; identity_follow; touch "$STOP_MARK"
+	: > "$T/r36-init.calls"
+	cmd_enroll /tmp/x.jwt >/dev/null
+	rm -f "$STOP_MARK"
+}
+enroll_case_stopped
+expect_equal "enroll, pin, stopped by the user: not started" "$(tr '\n' ' ' < "$T/r36-init.calls")" "stop "
 
 # the one enabled file has a name the router cannot be pinned to: refused before anything is written
 for odd in none 'my office' 'john@example.org'; do
@@ -1065,7 +1106,8 @@ set_option ""
 printf '#!/bin/sh\nexit 1\n' > "$ZET"
 rc=0; out=$(cmd_enroll /tmp/x.jwt) || rc=$?
 expect_equal "enroll, failure: status" "$rc" 1
-expect_equal "enroll, failure: the pin is taken back, the option is unset again" "$(cat "$OPT")" ""
+expect_equal "enroll, failure: the option was never written" "$(cat "$OPT")$(grep -c 'set ' "$UCI_CALLS")" 0
+unset -f sleep
 
 # identity-set
 echo "r36: cmd_identity_set"
@@ -1136,6 +1178,7 @@ expect_equal "remove, no such file: 2" "$rc" 2
 # The real guard functions again (the blocks above replaced some of them).
 # shellcheck disable=SC1090
 . "$GUARD" || { echo "cannot source the guard" >&2; exit 2; }
+IDENT_MARK="$T/identity-mark"
 IDENT_DIR="$T/r37-identities"
 STATE_ROOT="$T/r37-state"
 STOP_MARK="$T/r37.stop"
@@ -1284,75 +1327,49 @@ set_wifi ""
 rc=0; cmd_identity_remove beta || rc=$?
 expect_equal "remove, the Wi-Fi has no identity: ok" "$rc" 0
 
-# identity-choose and the Wi-Fi service
-echo "r37: cmd_identity_choose, the hook"
-# Every call is logged with the router's option as it is at that moment.
-printf '#!/bin/sh\necho "router $1 option=$(cat "%s")" >> "%s"\n' "$OPT" "$CALLS" > "$INIT"
+# the router's choice and the Wi-Fi service
+echo "r38: identity_follow and the Wi-Fi service"
+# Every call is logged with the mark as it is at that moment.
+IDENT_MARK="$T/r38.wifi-mark"
+printf '#!/bin/sh\necho "router $1 mark=$(cat "%s")" >> "%s"\n' "$IDENT_MARK" "$CALLS" > "$INIT"
 cat > "$WIFI_INIT" <<WEND
 #!/bin/sh
-echo "wifi \$1 option=\$(cat "$OPT")" >> "$CALLS"
+echo "wifi \$1 mark=\$(cat "$IDENT_MARK")" >> "$CALLS"
 [ "\$1" != reload ] || exit "\$(cat "$T/r37.reload-rc" 2>/dev/null || echo 0)"
 exit 0
 WEND
 chmod +x "$INIT" "$WIFI_INIT"
 wifi_installed
-choose_case() {
+follow_case() {
 	: > "$CALLS"
-	rc=0; cmd_identity_choose "$1" || rc=$?
+	set_option "$1"
+	identity_follow
 	calls=$(tr '\n' ';' < "$CALLS")
 }
 prepare_r37
-set_option "alpha"
-choose_case beta
-expect_equal "choose: status" "$rc" 0
-expect_equal "choose: stop_tunnel first, the commit between the stop and the start, reload last" "$calls" \
-	"wifi stop_tunnel option=alpha;router stop option=alpha;router start option=beta;wifi reload option=beta;"
-choose_case beta
-expect_equal "choose the same id: the Wi-Fi is not touched" "$rc$calls" "0"
-choose_case none
-expect_equal "choose none: the hook runs" "$rc$calls" "0wifi stop_tunnel option=beta;router stop option=beta;router start option=none;wifi reload option=none;"
-for bad in gone ../x config; do
-	choose_case "$bad"
-	expect_equal "choose '$bad': refused before anything is stopped" "$rc$calls" "2"
-done
-# a tunnel the user stopped stays stopped; the Wi-Fi still follows
-set_option "alpha"
-touch "$STOP_MARK"
-choose_case beta
+echo 1000 > "$START_MARK"
 rm -f "$STOP_MARK"
-expect_equal "choose, stopped by the user: no router start, the Wi-Fi follows" "$rc$calls" \
-	"0wifi stop_tunnel option=alpha;router stop option=alpha;wifi reload option=beta;"
-# uci fails: the old identity comes back, and so does the Wi-Fi
-set_option "alpha"
-UCI_FAIL=1
-choose_case beta
-unset UCI_FAIL
-expect_equal "choose, uci fails: 1, router and Wi-Fi started again, option kept" "$rc$calls" \
-	"1wifi stop_tunnel option=alpha;router stop option=alpha;router start option=alpha;wifi reload option=alpha;"
-# the file goes while the tunnel stops
-set_option "alpha"
-printf '#!/bin/sh\necho "router $1 option=$(cat "%s")" >> "%s"\n[ "$1" != stop ] || rm -f "%s/beta.json"\n' "$OPT" "$CALLS" "$IDENT_DIR" > "$INIT"
-choose_case beta
-add_ctrl_identity beta
-expect_equal "choose, file removed meanwhile: 2, the Wi-Fi follows" "$rc$calls" \
-	"2wifi stop_tunnel option=alpha;router stop option=alpha;router start option=alpha;wifi reload option=alpha;"
-printf '#!/bin/sh\necho "router $1 option=$(cat "%s")" >> "%s"\n' "$OPT" "$CALLS" > "$INIT"
-# the Wi-Fi service fails to follow: exit 6, the choice is written
-set_option "alpha"
+echo alpha > "$IDENT_MARK"
+follow_case beta
+expect_equal "follow: the Wi-Fi's tunneler stops first, the service reloads last, then the mark" "$calls$(cat "$IDENT_MARK")" \
+	"wifi stop_tunnel mark=alpha;router stop mark=alpha;router start mark=alpha;wifi reload mark=alpha;beta"
+follow_case beta
+expect_equal "follow, nothing changed: the Wi-Fi is not touched" "$calls" ""
+touch "$STOP_MARK"
+follow_case none
+rm -f "$STOP_MARK"
+expect_equal "follow, stopped by the user: no router start, the Wi-Fi follows" "$calls" \
+	"wifi stop_tunnel mark=beta;router stop mark=beta;wifi reload mark=beta;"
+# a Wi-Fi service that fails is logged, not repeated on every pass
 echo 1 > "$T/r37.reload-rc"
-choose_case beta
-expect_equal "choose, the Wi-Fi reload fails: 6" "$rc" 6
-expect_equal "choose, the Wi-Fi reload fails: the option is written" "$(cat "$OPT")" beta
+( log() { echo "$*" > "$T/r38.log"; }; follow_case alpha )
+expect_contains "follow, the Wi-Fi reload fails: logged" "$(cat "$T/r38.log")" "did not follow"
+expect_equal "follow, the Wi-Fi reload fails: the change is done" "$(cat "$IDENT_MARK")" alpha
 rm -f "$T/r37.reload-rc"
 # without the package nothing of it is called
-wifi_removed
-chmod -x "$WIFI_INIT"
-set_option "alpha"
-choose_case beta
-expect_equal "choose, no Wi-Fi service: only the router's calls" "$rc$calls" "0router stop option=alpha;router start option=beta;"
 rm -f "$WIFI_INIT"
-choose_case alpha
-expect_equal "choose, no Wi-Fi service file at all" "$rc$calls" "0router stop option=beta;router start option=alpha;"
+follow_case beta
+expect_equal "follow, no Wi-Fi service: only the router's calls" "$calls" "router stop mark=alpha;router start mark=alpha;"
 # a hand-written identity option and the file list stay untouched by the hook: no write to ziti_wifi
 expect_equal "no code path of the guard writes the Wi-Fi's config" "$(grep -c 'uci .*\(set\|delete\|commit\|add\) ziti_wifi' "$GUARD")" 0
 

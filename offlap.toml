@@ -37,7 +37,7 @@ build_args = { RELEASE = "25.12.7", ROOTFS = "armsr/armv8" }
 platform = "linux/arm64"
 memory = "1G"
 podman = [
-  "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--volume=/sys:/run/sys:ro", "--device=/dev/net/tun",
+  "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--cap-add=NET_RAW", "--volume=/sys:/run/sys:ro", "--device=/dev/net/tun",
   "--sysctl=net.ipv4.ip_forward=1", "--sysctl=net.ipv6.conf.all.forwarding=1", "--sysctl=net.ipv6.conf.all.disable_ipv6=0", "--sysctl=net.ipv6.conf.default.disable_ipv6=0",
 ]
 run = ["env"]
@@ -48,7 +48,7 @@ build_args = { RELEASE = "25.12.7", ROOTFS = "x86/64" }
 platform = "linux/amd64"
 memory = "1G"
 podman = [
-  "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--volume=/sys:/run/sys:ro", "--device=/dev/net/tun",
+  "--cap-add=NET_ADMIN", "--cap-add=SYS_ADMIN", "--cap-add=NET_RAW", "--volume=/sys:/run/sys:ro", "--device=/dev/net/tun",
   "--sysctl=net.ipv4.ip_forward=1", "--sysctl=net.ipv6.conf.all.forwarding=1", "--sysctl=net.ipv6.conf.all.disable_ipv6=0", "--sysctl=net.ipv6.conf.default.disable_ipv6=0",
 ]
 run = ["env"]

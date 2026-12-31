@@ -15,9 +15,8 @@
 #   identities          Print the identities and their state as JSON.
 #   enroll <jwt-file>   Enroll an identity: first line its id, second line "selected" when
 #                       it became the router's identity. Exit 7: choose one first.
-#   identity-choose <id|none>  Choose the one identity the router uses (or none). With the
-#                       Wi-Fi package installed it stops the Wi-Fi's own tunneler first and
-#                       reloads the Wi-Fi service after; exit 6: that reload failed.
+#   identity-choose <id|none>  Set the one identity the router uses (or none) and wait for
+#                       the watchdog to apply it. Exit 6: it did not in time.
 #   identity-set <id> <0|1>   Turn the router's identity off or on.
 #   identity-remove <id>      Delete an identity from the list. Exit 4: the router uses it,
 #                       exit 5: the Wi-Fi network uses it.
@@ -49,6 +48,8 @@ FABRIC_NAMES="/var/run/ziti-fabric-names"
 STATE_FILE="/var/run/ziti-guard.state"
 STOP_MARK="/var/run/ziti-stopped"
 START_MARK="/var/run/ziti-started"
+# The router's choice that the running services follow; see identity_follow.
+IDENT_MARK="/var/run/ziti-identity"
 SERVICE_NAMES="/etc/ziti/service-names"
 SERVICE_PREFIXES="/etc/ziti/service-prefixes"
 AUTH_ALL="/var/run/ziti-auth-all"
@@ -1846,6 +1847,31 @@ sync_key() {
 		cat "$SERVICE_PREFIXES" "$FABRIC_RESULT" "$FABRIC_HOSTS" 2>/dev/null; } | md5sum
 }
 
+# The router's identity is the option ziti.main.identity. Whoever changes it (the Settings
+# page, an enrollment, identity-choose, uci by hand, LuCI taking an unconfirmed change back),
+# only the watchdog applies it, so two changes can never overlap. The order matters. An
+# identity file must never be held by two processes, so the Wi-Fi's own tunneler stops before
+# the router's one, and the Wi-Fi service works out last what to run. The caches of the old
+# identity go while the tunnel is down. A tunnel that was not running stays so.
+identity_follow() {
+	local want
+	want=$(router_choice)
+	# The first pass after a boot or an install: the services started with this choice.
+	[ -e "$IDENT_MARK" ] || { echo "$want" > "$IDENT_MARK"; return 0; }
+	[ "$want" != "$(cat "$IDENT_MARK")" ] || return 0
+	log "the router's identity is now: $want"
+	# In a file: the stop below looks like a stop by hand, and a pass that was killed in the
+	# middle must not leave the tunnel stopped.
+	[ -e "$START_MARK" ] && [ ! -e "$STOP_MARK" ] && : > "$IDENT_MARK.start"
+	wifi_stop_tunnel
+	"$INIT" stop >/dev/null 2>&1
+	cache_reset
+	[ ! -e "$IDENT_MARK.start" ] || "$INIT" start >/dev/null 2>&1
+	wifi_reload || log "the Wi-Fi service did not follow the change"
+	echo "$want" > "$IDENT_MARK"
+	rm -f "$IDENT_MARK.start"
+}
+
 cmd_watchdog() {
 	local interval fails recover health bad=0 good=0 key now synced="" synced_at=0 down=0
 	log "watchdog started"
@@ -1858,6 +1884,7 @@ cmd_watchdog() {
 		interval=$(cfg_num watchdog_interval 5 1)
 		fails=$(cfg_num watchdog_fails 3)
 		recover=$(cfg_num watchdog_recover 2)
+		identity_follow
 		# The health check runs on every pass, the sync less often. The key is read before
 		# the sync, so a change during it makes the next pass sync again.
 		key=$(sync_key)
@@ -2116,71 +2143,62 @@ cmd_enroll() {
 			valid_id "$pin" || return 7
 		fi
 	fi
-	# The option comes before the new file: a crash in between cannot leave an unset
-	# choice with two files in the directory.
-	[ -z "$pin" ] || { uci set "ziti.main.identity=$pin" && uci commit ziti || return 1; }
-	# The process id keeps two enrollments in the same second apart.
+	# The process id keeps two enrollments in the same second apart. The new file gets its
+	# place in the list last: a failure or a crash before that changes nothing, and an unset
+	# choice never sees two files.
 	id="identity-$(date +%s)-$$"
 	out="$IDENT_DIR/$id.json"
+	rm -f "$IDENT_DIR"/.identity-*.new
 	logf=$(mktemp) || return 1
-	if ! "$ZET" enroll --jwt "$jwt" --identity "$out" >"$logf" 2>&1 || [ ! -s "$out" ]; then
-		rm -f "$out"
-		[ -z "$pin" ] || { uci -q delete ziti.main.identity; uci commit ziti; }
+	if ! "$ZET" enroll --jwt "$jwt" --identity "$IDENT_DIR/.$id.new" >"$logf" 2>&1 || [ ! -s "$IDENT_DIR/.$id.new" ]; then
+		rm -f "$IDENT_DIR/.$id.new"
 		enroll_failure "$logf"
 		rm -f "$logf"
 		return 1
 	fi
 	rm -f "$logf"
-	chmod 0600 "$out"
+	chmod 0600 "$IDENT_DIR/.$id.new"
 	# Until the tunneler loads it, the token's file name is the only readable name there is.
 	ident_name_save "$id" "${2:-}"
-	# The running tunneler still has the command line that scans the directory: it restarts
-	# with the pinned one, so a respawn cannot load the new file as well.
-	[ -z "$pin" ] || ! tunnel_running || "$INIT" restart >/dev/null 2>&1
+	if [ -n "$pin" ]; then
+		# The running tunneler scans the directory: it restarts with the pinned one first.
+		uci set "ziti.main.identity=$pin" && uci commit ziti || { rm -f "$IDENT_DIR/.$id.new" "$IDENT_DIR/$id.name"; return 1; }
+		# The token is used up by now, so the new file is kept even when the watchdog is late.
+		identity_wait
+	fi
+	mv "$IDENT_DIR/.$id.new" "$out"
 	if [ "$selected" = 1 ]; then
 		uci set "ziti.main.identity=$id" && uci commit ziti
-		# The tunneler reads its identity only when it starts.
-		"$INIT" restart >/dev/null 2>&1
+		identity_wait
 	fi
 	echo "$id"
 	[ "$selected" = 0 ] || echo selected
 }
 
-# The Wi-Fi package keeps its own tunneler on one identity file, and the file must never be
-# held by two processes: its tunneler stops before the router's one does, and the service
-# works out again what to run once the new choice is written. Nothing without the package.
+# The service of the Wi-Fi package. Nothing without the package.
 wifi_stop_tunnel() { [ ! -x "$WIFI_INIT" ] || "$WIFI_INIT" stop_tunnel >/dev/null 2>&1; }
 wifi_reload() { [ ! -x "$WIFI_INIT" ] || "$WIFI_INIT" reload >/dev/null 2>&1; }
 
-# Stop, forget the old identity's names, write the option, start: the tunnel is down while
-# the caches go, so no watchdog pass can merge the old names back. A tunnel the user had
-# stopped stays stopped. Exit 6: the Wi-Fi service could not follow the change.
+# True while the services still run with an earlier choice.
+identity_pending() { [ "$(cat "$IDENT_MARK" 2>/dev/null)" != "$(router_choice)" ]; }
+
+# Wait for the watchdog to apply the choice, longer than its slowest check takes.
+identity_wait() {
+	local i=0
+	while identity_pending; do
+		[ "$i" -lt 45 ] || return 6
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
 cmd_identity_choose() {
-	local want="$1" stopped=0
-	if [ "$want" != none ]; then
-		valid_id "$want" || return 2
-		[ -s "$IDENT_DIR/$want.json" ] || return 2
+	if [ "$1" != none ]; then
+		valid_id "$1" || return 2
+		[ -s "$IDENT_DIR/$1.json" ] || return 2
 	fi
-	[ "$(uci_get identity)" = "$want" ] && return 0
-	[ -e "$STOP_MARK" ] && stopped=1
-	wifi_stop_tunnel
-	"$INIT" stop >/dev/null 2>&1
-	# The file can go while the tunnel stops (a remove in another session).
-	if [ "$want" != none ] && [ ! -s "$IDENT_DIR/$want.json" ]; then
-		[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
-		wifi_reload
-		return 2
-	fi
-	cache_reset
-	if ! { uci set "ziti.main.identity=$want" && uci commit ziti; }; then
-		# The option is unchanged: the old identity comes back.
-		[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
-		wifi_reload
-		return 1
-	fi
-	[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
-	wifi_reload || return 6
-	return 0
+	[ "$(uci_get identity)" = "$1" ] || { uci set "ziti.main.identity=$1" && uci commit ziti; } || return 1
+	identity_wait
 }
 
 cmd_identity_set() {
@@ -2323,7 +2341,7 @@ cmd_uninstall() {
 		echo "commit firewall"
 	} | uci -q batch
 	/etc/init.d/firewall reload >/dev/null 2>&1
-	rm -f "$SERVICE_NAMES" "$SERVICE_NAMES_NOW" "$DNS_RETRY" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" /etc/ziti/.fw4-replies.*
+	rm -f "$SERVICE_NAMES" "$SERVICE_NAMES_NOW" "$DNS_RETRY" "$SERVICE_PREFIXES" "$PROBE_POOL" "$PROBE_POOL.sum" "$FABRIC_NAMES" "$IDENT_MARK" "$IDENT_MARK.start" /etc/ziti/.fw4-replies.*
 }
 
 # For a look at what the watchdog would check. A status file stands in for the live tunnel.
@@ -2343,7 +2361,7 @@ cmd_probes() {
 # A check already under way may overwrite the file after Stop or Restart, so the marks win.
 current_state() {
 	if [ -e "$STOP_MARK" ]; then echo stopped
-	elif in_grace; then echo starting
+	elif in_grace || { [ -e "$IDENT_MARK" ] && identity_pending; }; then echo starting
 	else cat "$STATE_FILE" 2>/dev/null || echo starting; fi
 }
 

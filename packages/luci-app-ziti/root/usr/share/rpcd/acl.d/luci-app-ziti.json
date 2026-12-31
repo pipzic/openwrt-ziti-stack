@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"ziti": [ "enroll", "set_identity", "remove_identity", "set_router_identity", "service_action", "set_autostart", "check_update", "upgrade_zet" ]
+				"ziti": [ "enroll", "set_identity", "remove_identity", "service_action", "set_autostart", "check_update", "upgrade_zet" ]
 			},
 			"uci": [ "ziti" ]
 		}

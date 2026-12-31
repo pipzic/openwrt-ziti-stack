@@ -4,6 +4,28 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r38 - 2026-12-31
+
+The web interface is easier to read, and each choice is made in one place.
+
+### Changed
+
+- **The identity of the router is chosen on the Settings page,** as an ordinary setting that is saved with **Save & Apply**. The watchdog applies it within a few seconds, whether it was changed in LuCI, with `uci`, or by LuCI taking a change back. Only this setting restarts the tunnel.
+- **The Identities page only shows who uses each identity:** the router, the Wi-Fi network, or nobody. Enroll, Remove, Enable and Disable are there as before.
+- **The Wi-Fi page looks and works like the Settings page:** the state and its buttons first, then the main settings, then the rarely needed ones. A new identity is enrolled on the Identities page only.
+
+### Removed
+
+- The rpcd method `set_router_identity`. The choice is the option `ziti.main.identity`.
+
+### Fixed
+
+- **Check for updates** on the Settings page could not be pressed since r35.
+- A failed enrollment changes nothing on the router.
+- The Identities page shows the real state of an identity that only the Wi-Fi uses. Before, it said "Not used".
+- The Wi-Fi page keeps what you typed in when a change fails, and offers no form when it cannot read the current settings.
+- The Wi-Fi page warns about parts changed by hand while the network is off too.
+
 ## 1.22.1-r37 - 2026-12-31
 
 A new optional package adds a Wi-Fi network that works only through Ziti.

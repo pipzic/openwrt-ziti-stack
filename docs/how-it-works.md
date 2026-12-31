@@ -44,19 +44,19 @@ With such a full tunnel, replies to connections from the internet (port forwards
 
 ## Which identity the router uses
 
-All enrolled identities are in one list, `/etc/ziti/identities/`. The router uses exactly one of them, or none. Select it on the Identities page, or run:
+All enrolled identities are in one list, `/etc/ziti/identities/`. The router uses exactly one of them, or none. Choose it on the Settings page, or run:
 
 ```sh
 uci set ziti.main.identity=<id>     # the file name without .json, or none
 uci commit ziti
-/etc/init.d/ziti-edge-tunnel restart
 ```
 
-A new choice restarts the tunnel and drops connections for a few seconds. With **None** the list stays and the tunnel does not run.
+The watchdog applies the choice within a few seconds, whoever made it. The tunnel restarts and connections drop for a few seconds. With **None** the list stays and the tunnel does not run.
 
-- **Only you change the choice.** A newly enrolled identity is selected automatically only when the list was empty.
-- **The identity in use cannot be removed.** Select another one, or None, first. On/off works for the selected identity only.
-- **After an update from r35 or older** nothing changes: without a choice the router loads every enabled identity, as before, and the page asks you to choose. If exactly one is enabled when you enroll another, the enabled one is selected for you. If several are enabled, enrolling is refused until you choose.
+- **Only you change the choice.** A newly enrolled identity is chosen automatically only when the list was empty.
+- **The Identities page shows who uses each identity:** the router, the Wi-Fi network, or nobody. Nothing is chosen there.
+- **The identity in use cannot be removed.** Choose another one, or None, first. Enable and Disable work only for the identity of the router.
+- **After an update from r35 or older** nothing changes: without a choice the router loads every enabled identity, as before, and the Status page asks you to choose. If exactly one is enabled when you enroll another, the enabled one is chosen for you. If several are enabled, enrolling is refused until you choose.
 - **State.** What the tunneler learns at run time (names, on/off) is in `/etc/ziti/state/<id>/`. It is removed together with the identity.
 
 ## The watchdog

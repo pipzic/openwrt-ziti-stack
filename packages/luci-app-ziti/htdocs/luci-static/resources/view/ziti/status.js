@@ -3,6 +3,7 @@
 'require view';
 'require rpc';
 'require ui';
+'require ziti.common as common';
 
 var callStatus = rpc.declare({
 	object: 'ziti', method: 'status', expect: { }
@@ -31,15 +32,7 @@ function actionButton(label, action, style) {
 	}, label);
 }
 
-function row(title, content, hint) {
-	return E('div', { 'class': 'cbi-value' }, [
-		E('label', { 'class': 'cbi-value-title' }, title),
-		E('div', { 'class': 'cbi-value-field' }, [].concat(
-			content,
-			hint ? E('div', { 'class': 'cbi-value-description' }, hint) : []
-		))
-	]);
-}
+var row = common.row;
 
 function stateLabel(state) {
 	switch (state) {
@@ -74,17 +67,17 @@ function warningText(w) {
 	}
 }
 
-// The router's one identity, as chosen on the Identities page.
+// The router's one identity, as chosen on the Settings page.
 function identityRow(ident) {
 	switch (ident.mode) {
 	case 'id':
-		return row(_('Identity'), (ident.name || ident.id) + (ident.missing ? ' ' + _('(file missing)') : ''),
-			ident.missing ? _('Choose the identity on the Identities page.') : null);
+		return row(_('Router identity'), (ident.name || ident.id) + (ident.missing ? ' ' + _('(file missing)') : ''),
+			ident.missing ? _('Choose the identity on the Settings page.') : null);
 	case 'none':
-		return row(_('Identity'), _('None'));
+		return row(_('Router identity'), _('None (the router does not use Ziti)'));
 	default:
-		return row(_('Identity'), _('Not chosen: every enabled identity is used'),
-			_('Choose the identity on the Identities page.'));
+		return row(_('Router identity'), _('Not chosen: every enabled identity is used'),
+			_('Choose the identity on the Settings page.'));
 	}
 }
 

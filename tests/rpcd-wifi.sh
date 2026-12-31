@@ -411,8 +411,8 @@ assert set(r) | set(w) == {"ziti_wifi", "ziti"}, "other objects"
 methods = set(re.findall(r'^\t\t\t(\w+)\)\s+method_', src, re.M))
 listed = set(r["ziti_wifi"]) | set(w["ziti_wifi"])
 assert methods == listed, "methods %s vs acl %s" % (sorted(methods), sorted(listed))
-assert set(r["ziti"]) == {"list_identities", "job_status"}, r["ziti"]
-assert set(w["ziti"]) == {"enroll", "set_router_identity"}, w["ziti"]
+assert set(r["ziti"]) == {"list_identities"}, r["ziti"]
+assert "ziti" not in w, w["ziti"]
 assert not (set(r["ziti_wifi"]) & {"apply", "set_identity", "set_enabled", "delete"}), "write method in read"
 assert "uci" not in acl["read"] and "uci" not in acl["write"], "uci access is not needed"
 # The menu declares the child only.
@@ -432,7 +432,7 @@ done
 for code in $(sed -n 's/.*warning \([a-z_]*\) .*/\1/p' "$WSCRIPT" | sort -u); do
 	grep -q "case '$code':" "$JS" && pass || fail "wifi.js has no text for the warning code $code"
 done
-for code in $(sed -n 's/.*\(fail\|err\) \([a-z_]*\) .*/\2/p' "$WSCRIPT" | sort -u) rollback_incomplete choose_failed choose_partial status_failed check_failed; do
+for code in $(sed -n 's/.*\(fail\|err\) \([a-z_]*\) .*/\2/p' "$WSCRIPT" | sort -u) rollback_incomplete status_failed check_failed; do
 	grep -q "case '$code':" "$JS" && pass || fail "wifi.js has no text for the error code $code"
 done
 
