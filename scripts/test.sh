@@ -15,14 +15,16 @@ expect_version="${EXPECT_ZET_VERSION:-$(. "$ROOT/versions.env" && echo "$ZET_VER
 # Official rootfs archive, verified through its signed sha256sums. OpenWrt's
 # Docker Hub images carry a non-standard platform label that docker run rejects.
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+cache="openwrt-ziti-stack-apk-$$"
+trap 'rm -rf "$work"; docker volume rm -f "$cache" >/dev/null 2>&1' EXIT
+docker volume create "$cache" >/dev/null
 docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$work:/out" \
   --entrypoint /bin/bash openwrt-ziti-stack-builder -c \
   'source /opt/openwrt-ziti-stack/scripts/common.sh; verified_fetch "$1" armsr/armv8 "openwrt-[0-9.]+-armsr-armv8-rootfs\\.tar\\.gz" /out' \
   _ "$release"
 docker import --platform linux/arm64 "$work"/openwrt-*-rootfs.tar.gz "$IMAGE" >/dev/null
 
-for test_case in install wrong-key tampered binary guard-unit lifecycle identity; do
+for test_case in fetch install wrong-key tampered binary guard-unit lifecycle identity; do
   printf '=== %s: %s\n' "$release" "$test_case"
   # The binary case adds an nft rule in the container's own network namespace, and the
   # lifecycle case a routing rule and a route.
@@ -30,7 +32,7 @@ for test_case in install wrong-key tampered binary guard-unit lifecycle identity
   case "$test_case" in binary|lifecycle) caps=(--cap-add NET_ADMIN) ;; esac
   docker run --rm --platform linux/arm64 "${caps[@]}" \
     --env "ZET_VERSION=$expect_version" \
-    --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" --volume "$ROOT:/repo:ro" \
+    --volume "$cache:/apk-cache" --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" --volume "$ROOT:/repo:ro" \
     "$IMAGE" /bin/sh /test/test-in-rootfs.sh "$test_case" "$release"
 done
 docker rmi "$IMAGE" >/dev/null

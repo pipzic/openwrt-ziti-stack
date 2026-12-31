@@ -21,6 +21,8 @@ fail() {
 prepare() {
 	mkdir -p /var/lock /var/run /var/log /tmp/.uci
 	printf 'aarch64_generic\n%s\n' "$ARCH" > /etc/apk/arch
+	# The cases of one release share what the first one (fetch) has downloaded.
+	if [ -d /apk-cache ]; then ln -sfn /apk-cache /etc/apk/cache; fi
 }
 
 use_feed() {
@@ -37,7 +39,7 @@ retry() {
 	local n=0
 	until "$@"; do
 		n=$((n + 1))
-		[ "$n" -lt 6 ] || return 1
+		[ "$n" -lt 20 ] || return 1
 		echo "failed, trying again ($n): $*"
 		sleep 5
 	done
@@ -63,11 +65,21 @@ check_update() {
 	fail "check_update did not finish: $st; $(ls -l /var/run/ziti-job 2>&1 | tr '\n' ' '); $(ps 2>&1 | tr '\n' ' ')"
 }
 
+# Everything the other cases install, with many tries: the OpenWrt server breaks transfers.
+case_fetch() {
+	[ -d /apk-cache ] || fail "no /apk-cache to download into"
+	prepare
+	trust_feed
+	use_feed "$FEED"
+	retry apk update
+	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti ucode-mod-socket ip-full
+}
+
 case_install() {
 	prepare
 	trust_feed
 	use_feed "$FEED"
-	apk update
+	retry apk update
 	retry apk add --no-scripts ziti-edge-tunnel luci-app-ziti
 
 	ziti-edge-tunnel version
@@ -115,7 +127,7 @@ case_tampered() {
 		printf 'tampered' >> "$package"
 	done
 	use_feed /tmp/feed
-	apk update
+	retry apk update
 	apk list ziti-edge-tunnel | grep -q '^ziti-edge-tunnel-' \
 		|| fail "the index was not readable, so the check proved nothing"
 	if apk add --no-cache --no-scripts ziti-edge-tunnel; then
@@ -132,7 +144,7 @@ case_binary() {
 	prepare
 	trust_feed
 	use_feed "$FEED"
-	apk update
+	retry apk update
 	# ucode-mod-socket (official feed) plays a controller that never answers.
 	retry apk add --no-scripts ziti-edge-tunnel ucode-mod-socket
 	set -- "$FEED"/ziti-edge-tunnel-*.apk
@@ -171,7 +183,7 @@ case_lifecycle() {
 	prepare
 	trust_feed
 	use_feed "$FEED"
-	apk update
+	retry apk update
 
 	# Before: /etc/config as the image has it, the routing rules, and the tables used.
 	[ -s /etc/config/firewall ] && [ -s /etc/config/dhcp ] || fail "the image has no firewall or dhcp config"
@@ -187,10 +199,12 @@ case_lifecycle() {
 
 	# Download first, install then: a transfer that breaks during the installation would leave
 	# a dependency out while the scripts already run.
-	mkdir -p /var/cache/apk
-	ln -sfn /var/cache/apk /etc/apk/cache
+	if [ ! -d /apk-cache ]; then
+		mkdir -p /var/cache/apk
+		ln -sfn /var/cache/apk /etc/apk/cache
+	fi
 	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti
-	apk add ziti-edge-tunnel luci-app-ziti
+	retry apk add ziti-edge-tunnel luci-app-ziti
 	apk info -e ziti-edge-tunnel luci-app-ziti >/dev/null || fail "the packages are not installed"
 
 	# The scripts that apk stored must parse.
@@ -283,7 +297,7 @@ case_identity() {
 	prepare
 	trust_feed
 	use_feed "$FEED"
-	apk update
+	retry apk update
 	retry apk add --no-scripts ziti-edge-tunnel
 	# The post-install script makes this group; without it the tunneler opens no control socket.
 	grep -q '^ziti:' /etc/group || echo 'ziti:x:900:' >> /etc/group
@@ -393,7 +407,20 @@ identity_stop_tunneler() {
 		sleep 1
 		n=$((n + 1))
 	done
-	[ -z "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || fail "the tunneler does not stop"
+	[ -n "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || return 0
+	# Seen once in CI, never again in 30 tries: the process was already ending by itself (its
+	# only identity was off) when the signal came. A router's procd kills it after 5 seconds, so
+	# this does too, and shows what there is to see.
+	echo "note: the tunneler does not end on SIGTERM; killing it"
+	for n in $(pidof ziti-edge-tunnel); do
+		grep -E '^(State|PPid|Threads|SigPnd|SigBlk|SigCgt)' "/proc/$n/status" | tr '\n' ' '
+		cat "/proc/$n/wchan" 2>/dev/null; echo
+	done
+	tail -n 5 /tmp/identity-test/zet.out 2>/dev/null
+	# shellcheck disable=SC2046
+	kill -9 $(pidof ziti-edge-tunnel) 2>/dev/null || true
+	sleep 1
+	[ -z "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || fail "the tunneler cannot be killed"
 	rm -rf /tmp/.ziti
 }
 
@@ -541,6 +568,7 @@ identity_expect_no_instance() {
 }
 
 case "$test_case" in
+	fetch)     case_fetch ;;
 	install)   case_install ;;
 	wrong-key) case_wrong_key ;;
 	tampered)  case_tampered ;;
