@@ -1,0 +1,1711 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# ziti-wifi -- one Wi-Fi network that carries nothing except what Ziti carries.
+#
+# Everything the network needs is created and removed here, by section name: wireless
+# ziti_wifi_2g and _5g, a bridge, an address with its own routing table, a DHCP pool,
+# two firewall zones and a Ziti-only DNS. The identity is one file of the common list
+# (/etc/ziti/identities); nothing here writes the router's own settings (ziti.*), moves,
+# disables or deletes an identity.
+#
+# Subcommands (exit 0 ok, 1 failed and rolled back, 2 invalid request, 3 conflict; on a
+# failure the last line of stdout is "error <code> <detail>"):
+#   apply <file>        Create the network or bring it to the settings in <file>: KEY=VALUE
+#                       lines (SSID KEY ENCRYPTION BANDS IDENTITY HIDDEN ISOLATE DNS_PUBLIC
+#                       MAXASSOC and the optional DTIM IEEE80211W IEEE80211K BSS_TRANSITION SUBNET
+#                       DHCP_START DHCP_LIMIT DHCP_LEASE RADIO_2G RADIO_5G). The file is
+#                       deleted at once. Progress: "step <word>" lines. Success: "created ...",
+#                       "warning ..." lines, then ok.
+#   teardown [purge]    Remove everything this package created ("removed ..." lines, then ok).
+#                       purge: package removal; also deletes /etc/config/ziti_wifi and the
+#                       runtime files.
+#   enable | disable    Switch the network on or off; the sections stay.
+#   set-identity <id>   The one identity of the network (empty: none).
+#   check               JSON array of {code, arg}: what is missing or changed by hand.
+#   status              JSON object, no password.
+#   mode                none | shared | own | router_choice_needed
+#   route               Make the default route of table 1910 match the mode (shared: via ziti0).
+#   plan                What the init script starts, as key=value lines.
+#   tunnel-pids         Pids of the second tunneler.
+#
+#!NOTE: written for BusyBox ash. Sourced with ZITI_WIFI_SOURCE_ONLY set, nothing runs.
+
+set -u
+
+PKG=ziti_wifi
+RUN=/var/run/ziti-wifi
+DELTA=$RUN/delta
+LOCK=$RUN/lock
+IDENT_DIR=/etc/ziti/identities
+CONF_DIR=/etc/config
+INIT=/etc/init.d/ziti-wifi
+GUARD=/usr/libexec/ziti-boot-guard
+ZET=ziti-edge-tunnel
+PROC=/proc
+SYSNET=/sys/class/net
+HOSTAPD_RUN=/var/run
+MEMINFO=/proc/meminfo
+# One prefix, ziti_wifi, for every name the router's stack sees; only paths and the package
+# name use hyphens.
+TABLE=1910
+TABLE_NAME=ziti_wifi
+BRIDGE=br-ziti_wifi
+TUN=ziti_wifi0
+MAIN_TUN=ziti0
+ZONE=ziti_wifi
+TUN_ZONE=ziti_wifi_tunnel
+DNS_PORT=5310
+DEFAULT_SUBNET=10.77.0.1/24
+RESOLVER_OWN=198.19.0.2
+RESOLVER_SHARED=198.18.0.2
+IPC_OWN=/tmp/.ziti-wifi/
+# Seconds to wait for a lock, for a part to come up, and for the access point.
+LOCK_WAIT=5
+UP_WAIT=10
+AP_WAIT=60
+MIN_MEM_KB=102400
+
+log() { logger -t ziti-wifi "$*"; }
+
+# The text of a JSON string: no control characters, backslash and quote escaped.
+json_str() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+# A value for "uci batch": single quotes, with each quote inside as '\''. Batch reads its
+# commands from standard input, so a password never appears in a command line.
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# ---- exit with a code the caller reads ----
+# Exit code 2: the request is wrong or cannot be met here. 3: it collides with something
+# on the router. 1: anything else, after the rollback.
+fail() {
+	local rc=1
+	case "$1" in
+		invalid_args|no_identity|not_found|no_radio|radio_off|no_wpad|no_sae|low_memory|router_choice_needed|open_not_confirmed|no_network) rc=2 ;;
+		name_taken|subnet_overlap|table_taken|priority_taken|busy) rc=3 ;;
+	esac
+	echo "error $1 ${2:--}"
+	exit "$rc"
+}
+
+# Inside the steps that change the router: remember why, and let the caller roll back.
+ERR_CODE=
+ERR_DETAIL=
+err() { ERR_CODE=$1; ERR_DETAIL=${2:--}; return 1; }
+
+PARAMS_FILE=
+LOCKED=
+OWN_DELTA=
+# What this run made: the params file, its staging directory, its copies of the files. A run
+# that only looks (status, check) never removes what another run is staging.
+cleanup() {
+	[ -z "$PARAMS_FILE" ] || rm -f "$PARAMS_FILE"
+	[ -z "$OWN_DELTA" ] || rm -rf "${DELTA:?}"
+	rm -f "${SHOW:?}".* "$RUN/diff$$.awk"
+	if [ "$LOCKED" = 1 ]; then rm -rf "$LOCK"; fi
+}
+
+# One change at a time: apply, teardown, enable and the rest take this lock.
+lock() {
+	local n=0 pid old
+	mkdir -p "$RUN" && chmod 0700 "$RUN" || return 1
+	while ! mkdir "$LOCK" 2>/dev/null; do
+		pid=$(cat "$LOCK/pid" 2>/dev/null)
+		# A holder that died leaves its directory behind. Moving it away is atomic: of
+		# several waiters only one gets it. If the directory changed hands since it was
+		# read, it is a live lock: it goes back.
+		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+			old=$LOCK.dead.$$
+			if mv "$LOCK" "$old" 2>/dev/null; then
+				if [ "$(cat "$old/pid" 2>/dev/null)" != "$pid" ] && [ ! -e "$LOCK" ]; then mv "$old" "$LOCK"; else rm -rf "$old"; fi
+			fi
+			continue
+		fi
+		[ "$n" -lt "$LOCK_WAIT" ] || return 1
+		n=$((n + 1))
+		sleep 1
+	done
+	echo $$ > "$LOCK/pid"
+	LOCKED=1
+}
+
+# ---- addresses ----
+# Sets S1..S4, or fails: four decimal numbers 0-255 without leading zeros.
+split4() {
+	local rest="$1" i=1 o
+	case "$rest" in *[!0-9.]*|''|.*|*.|*..*) return 1 ;; esac
+	while [ "$i" -le 4 ]; do
+		o=${rest%%.*}
+		case "$o" in ''|0?*) return 1 ;; esac
+		[ "${#o}" -le 3 ] && [ "$o" -le 255 ] || return 1
+		eval "S$i=$o"
+		if [ "$i" -lt 4 ]; then
+			case "$rest" in *.*) rest=${rest#*.} ;; *) return 1 ;; esac
+		elif [ "$rest" != "$o" ]; then
+			return 1
+		fi
+		i=$((i + 1))
+	done
+}
+
+is_ipv4() { split4 "$1"; }
+
+# Set by apply only; the other commands know the address from the network section.
+P_SUBNET=
+# Does $1 belong to the router itself (loopback, "this host", any address of an interface,
+# the address of the Wi-Fi network)? The kernel delivers such a packet locally, before any
+# rule of ours looks at it.
+is_local_ipv4() {
+	case "$1" in 0.*|127.*) return 0 ;; esac
+	[ "$1" != "${P_SUBNET%/*}" ] || return 0
+	[ "$1" != "$(uci -q get "network.$PKG.ipaddr" 2>/dev/null)" ] || return 0
+	ip -4 -o addr show 2>/dev/null | sed -n 's/^.* inet \([0-9.]*\)\/.*$/\1/p' | grep -qxF "$1"
+}
+
+# Mask octet for the bits $2 (0-8) of the prefix, for octet number $1.
+mask_octet() {
+	local bits=$((${2} - 8 * ($1 - 1)))
+	[ "$bits" -le 8 ] || bits=8
+	[ "$bits" -ge 0 ] || bits=0
+	echo $(((255 << (8 - bits)) & 255))
+}
+
+plen_mask() { echo "$(mask_octet 1 "$1").$(mask_octet 2 "$1").$(mask_octet 3 "$1").$(mask_octet 4 "$1")"; }
+
+# The network address of $1 under the prefix length $2.
+net_of() {
+	split4 "$1" || return 1
+	echo "$((S1 & $(mask_octet 1 "$2"))).$((S2 & $(mask_octet 2 "$2"))).$((S3 & $(mask_octet 3 "$2"))).$((S4 & $(mask_octet 4 "$2")))"
+}
+
+# 255.255.255.0 -> 24; nothing for a mask with holes.
+mask_plen() {
+	local n=0 o seen_part=0
+	split4 "$1" || return 1
+	for o in "$S1" "$S2" "$S3" "$S4"; do
+		# After an octet that is not 255 only zeros may follow.
+		[ "$seen_part" = 0 ] || [ "$o" = 0 ] || return 1
+		case "$o" in
+			255) n=$((n + 8)) ;;
+			254) n=$((n + 7)); seen_part=1 ;;
+			252) n=$((n + 6)); seen_part=1 ;;
+			248) n=$((n + 5)); seen_part=1 ;;
+			240) n=$((n + 4)); seen_part=1 ;;
+			224) n=$((n + 3)); seen_part=1 ;;
+			192) n=$((n + 2)); seen_part=1 ;;
+			128) n=$((n + 1)); seen_part=1 ;;
+			0) seen_part=1 ;;
+			*) return 1 ;;
+		esac
+	done
+	echo "$n"
+}
+
+# Do $1/$2 and $3/$4 share an address? Compared octet by octet: ash arithmetic may be 32 bit.
+overlap() {
+	local m="$2" i=1 mask a b
+	[ "$4" -ge "$m" ] || m=$4
+	split4 "$1" || return 1
+	# shellcheck disable=SC2034 # read through eval below
+	local a1=$S1 a2=$S2 a3=$S3 a4=$S4
+	split4 "$3" || return 1
+	while [ "$i" -le 4 ]; do
+		mask=$(mask_octet "$i" "$m")
+		eval "a=\$a$i b=\$S$i"
+		[ $((a & mask)) -eq $((b & mask)) ] || return 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# ---- processes ----
+# The pids of the processes started under one of the program names $1, whose command line
+# matches the case pattern $2 (arguments separated by single spaces, a space at the end).
+# BusyBox pidof finds a process by the name it was started with, which keeps this to a few
+# processes instead of the whole table. The match is made in the shell: a grep with the
+# pattern would find its own command line.
+proc_find() {
+	local p c
+	# shellcheck disable=SC2086 # a list of names
+	for p in $(pidof $1 2>/dev/null); do
+		[ -r "$PROC/$p/cmdline" ] || continue
+		c=$(tr '\0' ' ' < "$PROC/$p/cmdline" 2>/dev/null)
+		# shellcheck disable=SC2254 # the pattern is the argument
+		case "$c" in $2) echo "$p" ;; esac
+	done
+}
+
+tunnel_pids() { proc_find ziti-wifi-tunnel '*ziti-wifi-tunnel run*'; }
+dns_pids() { proc_find dnsmasq "*-p $DNS_PORT *"; }
+# The router's own tunneler. pidof finds the second one under this name too (same binary).
+main_pids() {
+	local p
+	for p in $(proc_find ziti-edge-tunnel '*run*'); do
+		case "$(tr '\0' ' ' < "$PROC/$p/cmdline" 2>/dev/null)" in *ziti-wifi-tunnel*) ;; *) echo "$p" ;; esac
+	done
+}
+
+# Is the identity file $1 held by a tunneler that is not ours? The same file in two
+# processes would fight over it, so the second tunneler never starts then.
+file_held() {
+	local p
+	for p in $(proc_find 'ziti-edge-tunnel ziti-wifi-tunnel' "* -i $1 *"); do
+		case "$(tr '\0' ' ' < "$PROC/$p/cmdline" 2>/dev/null)" in *ziti-wifi-tunnel\ run*) ;; *) return 0 ;; esac
+	done
+	return 1
+}
+
+# Run a command with its output in a file, killing it after $2 seconds (the same helper as
+# the guard: a frozen tunneler never answers its control socket).
+bounded() {
+	local out="$1" limit="$2" pid timer rc
+	shift 2
+	"$@" > "$out" 2>/dev/null &
+	pid=$!
+	( s=; trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$limit" & s=$!; wait "$s"; kill "$pid" 2>/dev/null ) &
+	timer=$!
+	wait "$pid" 2>/dev/null
+	rc=$?
+	kill "$timer" 2>/dev/null
+	wait "$timer" 2>/dev/null
+	return "$rc"
+}
+
+# Wait up to $1 seconds for the command that follows to succeed.
+wait_for() {
+	local n=0 limit="$1"
+	shift
+	while ! "$@"; do
+		[ "$n" -lt "$limit" ] || return 1
+		n=$((n + 1))
+		sleep 1
+	done
+}
+
+# ---- UCI ----
+# Our sections: package, name, type. Removal and the name check work from this list only.
+section_list() {
+	cat <<'EOF'
+wireless ziti_wifi_2g wifi-iface
+wireless ziti_wifi_5g wifi-iface
+network ziti_wifi_device device
+network ziti_wifi interface
+network ziti_wifi_rule_src rule
+network ziti_wifi_rule_in rule
+network ziti_wifi_rule_in_dead rule
+network ziti_wifi_rule_src_dead rule
+network ziti_wifi_rule6_dead rule6
+network ziti_wifi_route route
+dhcp ziti_wifi dhcp
+firewall ziti_wifi_zone zone
+firewall ziti_wifi_rule_dhcp rule
+firewall ziti_wifi_redirect_dns redirect
+firewall ziti_wifi_rule_dns_main rule
+firewall ziti_wifi_rule_dns_own rule
+firewall ziti_wifi_rule_dns_dead rule
+firewall ziti_wifi_tunnel_zone zone
+firewall ziti_wifi_forwarding forwarding
+firewall ziti_wifi_forwarding_main forwarding
+EOF
+}
+
+# An option of the package's own file.
+wopt() { uci -q get "$PKG.$PKG.$1" 2>/dev/null; }
+# The file may be missing (removed by hand, or after a purge); the section goes in with the
+# other staged changes.
+wifi_file() { [ -e "$CONF_DIR/$PKG" ] || : > "$CONF_DIR/$PKG"; }
+
+net_exists() { [ "$(uci -q get network.$PKG 2>/dev/null)" = interface ]; }
+
+# Staging goes to a private directory of our own, so a failed run leaves nothing in the
+# list of unsaved changes that LuCI shows. "commit" takes everything staged for the same
+# package, the user's too; that is why the user's staged edits make us stop (busy).
+ub() { uci -q -t "$DELTA" batch; }
+user_staged() { [ -n "$(uci -q changes "$1" 2>/dev/null)" ]; }
+has_changes() { [ -n "$(uci -q -t "$DELTA" changes "$1" 2>/dev/null)" ]; }
+# A new, empty private directory; what was read from the files is read again.
+new_delta() {
+	OWN_DELTA=1
+	rm -rf "${DELTA:?}"
+	show_reset
+	mkdir -p "$DELTA" && chmod 0700 "$DELTA"
+}
+# FORCE=1: package removal does not stop for edits somebody left unsaved.
+FORCE=0
+commit_pkg() {
+	if [ "$FORCE" != 1 ] && user_staged "$1"; then err busy "$1"; return 1; fi
+	uci -q -t "$DELTA" commit "$1" || { err apply_failed "commit_$1"; return 1; }
+	show_reset
+}
+busy_check() {
+	local p
+	for p in wireless network dhcp firewall "$PKG"; do
+		[ "$FORCE" = 1 ] || ! user_staged "$p" || return 1
+	done
+}
+
+# What the files hold now, read once per package with "uci show" (one call instead of one per
+# option) and thrown away after every commit. The password is left out: it is compared with
+# "uci get" and never copied to a file.
+SHOW=$RUN/show$$
+show_reset() { rm -f "${SHOW:?}".*; }
+show_file() {
+	if [ ! -e "$SHOW.$1" ]; then
+		mkdir -p "$RUN" && chmod 0700 "$RUN"
+		uci -q show "$1" 2>/dev/null | grep -v '\.key=' > "$SHOW.$1"
+	fi
+	echo "$SHOW.$1"
+}
+# The type of section $2 in package $1, from what "uci show" printed.
+sec_type() { awk -v k="$1.$2=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$(show_file "$1")"; }
+has_sec() { [ "$(sec_type "$1" "$2")" = "$3" ]; }
+
+# What a package should look like is printed as lines, one thing per line, fields apart by
+# tabs, and one awk compares them with what the files hold and prints the "uci batch" lines
+# for the difference only. A run with nothing to change commits nothing. One awk instead of a
+# uci call and a few processes per option: this runs on a router.
+#   S sec type             a section of this type        O sec opt value   an option
+#   L sec opt item...      a list                        D sec opt         no such option
+#   X sec type             no such section (of this type); a later S makes it anew
+want_sec() { printf 'S\t%s.%s\t%s\n' "$1" "$2" "$3"; }
+want_opt() { printf 'O\t%s\t%s\t%s\n' "$1" "$2" "$3"; }
+want_none() { printf 'D\t%s\t%s\n' "$1" "$2"; }
+want_gone() { printf 'X\t%s.%s\t%s\n' "$1" "$2" "$3"; }
+want_list() {
+	local sec="$1" opt="$2" item
+	shift 2
+	printf 'L\t%s\t%s' "$sec" "$opt"
+	for item in "$@"; do printf '\t%s' "$item"; done
+	printf '\n'
+}
+# The password is not in the copy of the files: it is looked at here, and a line for it is
+# printed only when it differs.
+want_key() {
+	local cur
+	if [ -z "$2" ]; then
+		if uci -q get "$1.key" >/dev/null 2>&1; then want_none "$1" key; fi
+	elif ! cur=$(uci -q get "$1.key" 2>/dev/null) || [ "$cur" != "$2" ]; then
+		want_opt "$1" key "$2"
+	fi
+}
+diff_awk() {
+	cat <<'EOF'
+BEGIN { FS = "\t"; mode = 0 }
+mode == 0 && $0 == "--" { mode = 1; next }
+mode == 0 { i = index($0, "="); cur[substr($0, 1, i - 1)] = substr($0, i + 1); next }
+# A quote inside the value becomes '\'' (split and join: no regular expression, no escaping rules)
+function q(v,   n, a, i, r) { n = split(v, a, "'"); r = a[1]; for (i = 2; i <= n; i++) r = r "'\\''" a[i]; return "'" r "'" }
+$1 == "S" { if (!($2 in cur) || cur[$2] != $3) print "set " $2 "=" $3; next }
+$1 == "O" {
+	k = $2 "." $3; w = q($4)
+	if (!(k in cur) || cur[k] != w) print "set " k "=" w
+	next
+}
+$1 == "D" { k = $2 "." $3; if (k in cur) print "delete " k; next }
+$1 == "X" {
+	if (!($2 in cur) || cur[$2] != $3) next
+	print "delete " $2
+	for (k in cur) if (k == $2 || index(k, $2 ".") == 1) delete cur[k]
+	next
+}
+$1 == "L" {
+	k = $2 "." $3; w = ""
+	for (i = 4; i <= NF; i++) w = w (i > 4 ? " " : "") q($i)
+	if ((k in cur) && cur[k] == w) next
+	if (k in cur) print "delete " k
+	for (i = 4; i <= NF; i++) print "add_list " k "=" q($i)
+}
+EOF
+}
+# Stage package $1 as the lines of the command that follows describe it.
+stage_pkg() {
+	local pkg="$1"
+	shift
+	diff_awk > "$RUN/diff$$.awk"
+	{ cat "$(show_file "$pkg")"; echo '--'; "$@"; } | awk -f "$RUN/diff$$.awk" | ub
+}
+# Every section of ours in package $1 is to go, except those listed in $2.
+want_ours_gone() {
+	local p s t keep="${2:-}"
+	section_list | while read -r p s t; do
+		[ "$p" = "$1" ] || continue
+		case " $keep " in *" $s "*) continue ;; esac
+		want_gone "$p" "$s" "$t"
+	done
+	return 0
+}
+# The sections of ours that exist, as package.name.
+ours_present() {
+	local p
+	{
+		for p in wireless network dhcp firewall "$PKG"; do cat "$(show_file "$p")"; done
+		echo '--'
+		section_list
+	} | awk '$0 == "--" { m = 1; next } !m { i = index($0, "="); cur[substr($0, 1, i - 1)] = substr($0, i + 1); next } (($1 "." $2) in cur) && cur[$1 "." $2] == $3 { print $1 "." $2 }'
+}
+
+# ---- the router's choice and the mode ----
+# The router's identity: unset, none or an id. A value that is not an id counts as none,
+# as in the guard. Only read.
+valid_id() { case "$1" in *[!A-Za-z0-9_.-]*|""|.|..|config|none) return 1 ;; esac; }
+router_choice() {
+	local v
+	v=$(uci -q get ziti.main.identity 2>/dev/null)
+	case "$v" in
+		'') echo unset ;;
+		none) echo none ;;
+		*) if valid_id "$v"; then echo "$v"; else echo none; fi ;;
+	esac
+}
+
+# The mode follows from the two choices and is never stored. While the router's choice is
+# unset its tunneler loads the whole identity directory, the Wi-Fi's file included: the
+# network then stays closed.
+mode_of() {
+	local c
+	[ -n "$1" ] || { echo none; return; }
+	c=$(router_choice)
+	case "$c" in
+		unset) echo router_choice_needed ;;
+		"$1") echo shared ;;
+		*) echo own ;;
+	esac
+}
+
+# The public resolvers asked through the tunnel. Unset: 1.1.1.1 for an own identity (a lookup
+# that has no route fails at once), none for a shared one (the query would enter ziti0 and
+# wait to be dropped). Present and empty: none.
+effective_dns() {
+	local mode="$1" v d out=
+	if v=$(uci -q get "$PKG.$PKG.dns_public" 2>/dev/null); then
+		# A hand edit may name an address of the router: it is never used (see is_local_ipv4).
+		for d in $v; do is_local_ipv4 "$d" || out="$out $d"; done
+		echo "${out# }"
+	elif [ "$mode" = own ]; then
+		echo 1.1.1.1
+	fi
+}
+
+ident_ok() { valid_id "$1" && [ -s "$IDENT_DIR/$1.json" ]; }
+
+# ---- what the router has ----
+radio_list() { uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'; }
+radio_band() {
+	local b
+	b=$(uci -q get "wireless.$1.band" 2>/dev/null)
+	if [ -z "$b" ]; then
+		case "$(uci -q get "wireless.$1.hwmode" 2>/dev/null)" in 11g) b=2g ;; 11a) b=5g ;; esac
+	fi
+	echo "$b"
+}
+radio_off() { [ "$(uci -q get "wireless.$1.disabled" 2>/dev/null)" = 1 ]; }
+
+# The radio for band $1: $2 if it still fits (a repeated run keeps its radio), else the first
+# one that is on. Sets PICKED and RADIO_STATE: ok, off (a radio exists but is switched off)
+# or none. A radio that is off is never switched on from here: that would also bring up the
+# stock networks. With $3 only $2 counts: the caller asked for exactly that radio.
+PICKED=
+RADIO_STATE=none
+pick_radio() {
+	local r
+	PICKED=
+	RADIO_STATE=none
+	for r in ${2:-} $([ -n "${3:-}" ] || radio_list); do
+		[ "$(uci -q get "wireless.$r" 2>/dev/null)" = wifi-device ] || continue
+		[ "$(radio_band "$r")" = "$1" ] || continue
+		if radio_off "$r"; then RADIO_STATE=off; continue; fi
+		RADIO_STATE=ok
+		PICKED=$r
+		return 0
+	done
+	return 0
+}
+
+# Does the Wi-Fi software support what the chosen encryption needs?
+wpad_has() { hostapd "-v$1" >/dev/null 2>&1; }
+
+# A second tunneler needs memory. $1: the identity the Wi-Fi is going to use. One that runs
+# already has its memory, so a change of such a network is not refused.
+check_memory() {
+	local s
+	[ "$(mode_of "$1")" = own ] || return 0
+	if net_exists && [ "$(wopt enabled)" != 0 ] && [ "$(mode_of "$(wopt identity)")" = own ]; then return 0; fi
+	s=$(mem_available_kb)
+	[ -z "$s" ] || [ "$s" -ge "$MIN_MEM_KB" ] || fail low_memory "${s}kB"
+}
+mem_available_kb() { sed -n 's/^MemAvailable: *\([0-9]*\) kB.*/\1/p' "$MEMINFO" 2>/dev/null; }
+
+# Print the ranges that the new subnet must not touch: "address plen" per line. Our own
+# bridge and tunnel are left out (a run that changes nothing must not collide with itself),
+# and so is everything shorter than /2: the halves of a full tunnel cover all addresses.
+taken_ranges() {
+	local line dest dev a
+	ip -N -4 -o route show table all 2>/dev/null | while read -r dest line; do
+		case "$dest" in
+			# The kind of a route, which -N prints as a number: 2 to 5 are the addresses of the
+			# router itself (local, broadcast), 6 to 9 are blackhole, unreachable, prohibit, throw.
+			default|[2-5]) continue ;;
+			[1-9]) dest=${line%% *}; [ "$dest" != default ] || continue ;;
+		esac
+		case "$line" in *"dev $BRIDGE"*|*"dev $TUN"*|*"table $TABLE"*) continue ;; esac
+		case "$dest" in */*) ;; *) dest=$dest/32 ;; esac
+		printf '%s %s\n' "${dest%/*}" "${dest#*/}"
+	done
+	ip -N -4 -o addr show 2>/dev/null | while read -r _ dev _ a _; do
+		case "$dev" in lo|"$BRIDGE"|"$TUN") continue ;; esac
+		case "$a" in */*) printf '%s %s\n' "${a%/*}" "${a#*/}" ;; esac
+	done
+	echo "198.18.0.0 15"
+	for a in $(uci -q get ziti.main.direct_sources 2>/dev/null) $(uci -q get ziti.main.services_sources 2>/dev/null); do
+		case "$a" in */*) ;; *) a=$a/32 ;; esac
+		printf '%s %s\n' "${a%/*}" "${a#*/}"
+	done
+}
+
+# Print the first range that $1/$2 touches and fail; print nothing and succeed when it is free.
+subnet_free() {
+	local hit
+	hit=$(taken_ranges | while read -r a p; do
+		is_uint "$p" && [ "$p" -ge 2 ] || continue
+		if overlap "$1" "$2" "$a" "$p"; then echo "$a/$p"; break; fi
+	done)
+	[ -z "$hit" ] || { echo "$hit"; return 1; }
+	return 0
+}
+
+# ---- parameters ----
+# What the form leaves out stays empty here; keep_current fills it in.
+params_default() {
+	P_SSID=Ziti P_KEY='' P_ENC=sae-mixed P_BANDS='' P_BANDS_SET=0 P_IDENT='' P_HIDDEN=0 P_ISOLATE=1
+	P_DNS='' P_DNS_SET=0 P_MAXASSOC='' P_DTIM='' P_W='' P_K='' P_V='' P_SUBNET=''
+	P_START='' P_LIMIT='' P_LEASE='' P_RADIO_2G='' P_RADIO_5G='' P_ENABLED=1
+}
+
+# The page shows only the common settings. The others keep the value they have: the default,
+# or what the owner set by hand. Management frame protection belongs to the kind of security,
+# so it is kept only while that stays the same.
+keep_current() {
+	[ -n "$P_SUBNET" ] || P_SUBNET=$O_SUBNET
+	[ -n "$P_START" ] || P_START=$O_START
+	[ -n "$P_LIMIT" ] || P_LIMIT=$O_LIMIT
+	[ -n "$P_LEASE" ] || P_LEASE=$O_LEASE
+	[ -n "$P_DTIM" ] || P_DTIM=$O_DTIM
+	[ -n "$P_K" ] || P_K=$O_K
+	[ -n "$P_V" ] || P_V=$O_V
+	if [ -z "$P_W" ] && [ "$P_ENC" = "$O_ENC" ]; then P_W=$O_W; fi
+	if [ "$P_DNS_SET" = 0 ]; then P_DNS=$O_DNS P_DNS_SET=$O_DNS_SET; fi
+	[ "$O_EXISTS" = 0 ] || P_ENABLED=$O_ENABLED
+}
+
+# Read the KEY=VALUE file and delete it. An unknown key is an error; the error names the
+# key, never a value.
+load_params() {
+	local f="$1" line k v
+	params_default
+	[ -r "$f" ] || fail invalid_args params_file
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in ''|'#'*) continue ;; esac
+		k=${line%%=*}
+		[ "$k" != "$line" ] || fail invalid_args line
+		v=${line#*=}
+		case "$k" in
+			SSID) P_SSID=$v ;;
+			KEY) P_KEY=$v ;;
+			ENCRYPTION) P_ENC=$v ;;
+			BANDS) P_BANDS=$v; P_BANDS_SET=1 ;;
+			IDENTITY) P_IDENT=$v ;;
+			HIDDEN) P_HIDDEN=$v ;;
+			ISOLATE) P_ISOLATE=$v ;;
+			DNS_PUBLIC) P_DNS=$v; P_DNS_SET=1 ;;
+			MAXASSOC) P_MAXASSOC=$v ;;
+			DTIM) P_DTIM=$v ;;
+			IEEE80211W) P_W=$v ;;
+			IEEE80211K) P_K=$v ;;
+			BSS_TRANSITION) P_V=$v ;;
+			SUBNET) P_SUBNET=$v ;;
+			DHCP_START) P_START=$v ;;
+			DHCP_LIMIT) P_LIMIT=$v ;;
+			DHCP_LEASE) P_LEASE=$v ;;
+			RADIO_2G) P_RADIO_2G=$v ;;
+			RADIO_5G) P_RADIO_5G=$v ;;
+			# The caller insists on the confirmation of an open network; nothing to do here.
+			CONFIRM_OPEN) ;;
+			*) fail invalid_args "$k" ;;
+		esac
+	done < "$f"
+	rm -f "$f"
+	PARAMS_FILE=
+}
+
+# The settings of the network that exists now, as O_*. Used to keep the password when the
+# form leaves it empty, to keep the radios, and to go back after a failed run.
+load_current() {
+	local b ref='' ip mask n
+	O_EXISTS=0 O_BANDS='' O_KEY='' O_ENC='' O_SSID='' O_HIDDEN=0 O_ISOLATE=1 O_MAXASSOC='' O_DTIM='' O_W='' O_K='' O_V=''
+	O_RADIO_2G='' O_RADIO_5G='' O_SUBNET=$DEFAULT_SUBNET O_START=100 O_LIMIT=150 O_LEASE=1h
+	O_IDENT='' O_ENABLED=1 O_DNS='' O_DNS_SET=0
+	net_exists || return 0
+	O_EXISTS=1
+	for b in 2g 5g; do
+		has_sec wireless "ziti_wifi_$b" wifi-iface || continue
+		O_BANDS="$O_BANDS $b"
+		[ -n "$ref" ] || ref=ziti_wifi_$b
+		case "$b" in
+			2g) O_RADIO_2G=$(uci -q get wireless.ziti_wifi_2g.device) ;;
+			5g) O_RADIO_5G=$(uci -q get wireless.ziti_wifi_5g.device) ;;
+		esac
+	done
+	O_BANDS=${O_BANDS# }
+	if [ -n "$ref" ]; then
+		O_SSID=$(uci -q get "wireless.$ref.ssid")
+		O_KEY=$(uci -q get "wireless.$ref.key")
+		O_ENC=$(uci -q get "wireless.$ref.encryption")
+		O_HIDDEN=$(uci -q get "wireless.$ref.hidden" || echo 0)
+		O_ISOLATE=$(uci -q get "wireless.$ref.isolate" || echo 1)
+		O_MAXASSOC=$(uci -q get "wireless.$ref.maxassoc")
+		O_DTIM=$(uci -q get "wireless.$ref.dtim_period")
+		O_W=$(uci -q get "wireless.$ref.ieee80211w")
+		O_K=$(uci -q get "wireless.$ref.ieee80211k")
+		O_V=$(uci -q get "wireless.$ref.bss_transition")
+	fi
+	ip=$(uci -q get "network.$PKG.ipaddr")
+	mask=$(uci -q get "network.$PKG.netmask")
+	if n=$(mask_plen "$mask") && [ -n "$ip" ]; then O_SUBNET=$ip/$n; fi
+	O_START=$(uci -q get "dhcp.$PKG.start" || echo 100)
+	O_LIMIT=$(uci -q get "dhcp.$PKG.limit" || echo 150)
+	O_LEASE=$(uci -q get "dhcp.$PKG.leasetime" || echo 1h)
+	O_IDENT=$(wopt identity)
+	O_ENABLED=$(wopt enabled)
+	[ "$O_ENABLED" = 0 ] || O_ENABLED=1
+	if O_DNS=$(uci -q get "$PKG.$PKG.dns_public" 2>/dev/null); then O_DNS_SET=1; fi
+}
+
+use_current() {
+	P_SSID=$O_SSID P_KEY=$O_KEY P_ENC=$O_ENC P_BANDS=$O_BANDS P_BANDS_SET=1 P_IDENT=$O_IDENT
+	P_HIDDEN=$O_HIDDEN P_ISOLATE=$O_ISOLATE P_MAXASSOC=$O_MAXASSOC P_DTIM=$O_DTIM P_W=$O_W P_K=$O_K P_V=$O_V
+	P_SUBNET=$O_SUBNET P_START=$O_START P_LIMIT=$O_LIMIT P_LEASE=$O_LEASE
+	P_ENABLED=$O_ENABLED P_DNS=$O_DNS P_DNS_SET=$O_DNS_SET
+	# The same radios as before.
+	BANDS_USE=
+	[ -z "$O_RADIO_2G" ] || BANDS_USE="2g:$O_RADIO_2G"
+	[ -z "$O_RADIO_5G" ] || BANDS_USE="$BANDS_USE 5g:$O_RADIO_5G"
+	BANDS_USE=${BANDS_USE# }
+}
+
+is_bool() { case "$1" in 0|1) return 0 ;; esac; return 1; }
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ]; }
+
+# Everything that can be checked without touching the router. A refusal ends the run; the
+# detail names the setting, never its value.
+check_form() {
+	local b len k
+	len=$(printf '%s' "$P_SSID" | LC_ALL=C wc -c)
+	[ "$len" -ge 1 ] && [ "$len" -le 32 ] || fail invalid_args ssid
+	#!NOTE: octal, not [:cntrl:]: OpenWrt's BusyBox tr has no classes and would remove letters.
+	[ "$(printf '%s' "$P_SSID" | LC_ALL=C tr -d '\001-\037\177')" = "$P_SSID" ] || fail invalid_args ssid
+	case "$P_ENC" in
+		psk2|sae|sae-mixed)
+			if [ -z "$P_KEY" ]; then
+				# Empty means unchanged for a network that exists.
+				[ -n "$O_KEY" ] && [ "$O_ENC" != none ] && [ "$O_ENC" != owe ] || fail invalid_args key
+				P_KEY=$O_KEY
+			fi
+			[ -z "$(printf '%s' "$P_KEY" | tr -d '\040-\176')" ] || fail invalid_args key
+			if [ "${#P_KEY}" = 64 ] && [ "$P_ENC" = psk2 ] && [ -z "$(printf '%s' "$P_KEY" | tr -d '0-9a-fA-F')" ]; then
+				: # a raw 64 digit key is for psk2 only
+			else
+				[ "${#P_KEY}" -ge 8 ] && [ "${#P_KEY}" -le 63 ] || fail invalid_args key
+			fi ;;
+		owe|none) P_KEY= ;;
+		*) fail invalid_args encryption ;;
+	esac
+	is_bool "$P_HIDDEN" || fail invalid_args hidden
+	is_bool "$P_ISOLATE" || fail invalid_args isolate
+	if [ -n "$P_MAXASSOC" ]; then
+		is_uint "$P_MAXASSOC" && [ "$P_MAXASSOC" -le 255 ] || fail invalid_args maxassoc
+		#!WARNING: no limit means no option: a maxassoc of 0 reaches hostapd as "no clients at all".
+		[ "$P_MAXASSOC" -ne 0 ] || P_MAXASSOC=''
+	fi
+	if [ -n "$P_DTIM" ]; then
+		is_uint "$P_DTIM" && [ "$P_DTIM" -ge 1 ] && [ "$P_DTIM" -le 255 ] || fail invalid_args dtim
+	fi
+	case "$P_W" in ''|0|1|2) ;; *) fail invalid_args ieee80211w ;; esac
+	case "$P_K" in ''|0|1) ;; *) fail invalid_args ieee80211k ;; esac
+	case "$P_V" in ''|0|1) ;; *) fail invalid_args bss_transition ;; esac
+	P_BANDS=$(echo "$P_BANDS" | tr ',' ' ')
+	for b in $P_BANDS; do
+		case "$b" in 2g|5g) ;; *) fail invalid_args bands ;; esac
+	done
+	[ "$P_BANDS_SET" = 0 ] || [ -n "$P_BANDS" ] || fail invalid_args bands
+	P_DNS=$(echo "$P_DNS" | tr ',' ' ')
+	for b in $P_DNS; do
+		is_ipv4 "$b" || fail invalid_args dns_public
+		# An address of the router itself would be answered by the router's own dnsmasq,
+		# whatever the state of Ziti: that breaks the kill switch.
+		is_local_ipv4 "$b" && fail invalid_args dns_public
+	done
+	case "$P_LEASE" in [0-9]*) ;; *) fail invalid_args dhcp_lease ;; esac
+	case "$P_LEASE" in *[!0-9smhdw]*) fail invalid_args dhcp_lease ;; esac
+	is_uint "$P_START" && [ "$P_START" -ge 2 ] || fail invalid_args dhcp_start
+	is_uint "$P_LIMIT" && [ "$P_LIMIT" -ge 1 ] || fail invalid_args dhcp_limit
+	for k in "$P_RADIO_2G" "$P_RADIO_5G"; do
+		case "$k" in *[!A-Za-z0-9_]*) fail invalid_args radio ;; esac
+	done
+
+	# The identity: one file of the common list. Never chosen here, never guessed.
+	case "$P_IDENT" in ''|none) fail no_identity - ;; esac
+	valid_id "$P_IDENT" || fail invalid_args identity
+	[ -s "$IDENT_DIR/$P_IDENT.json" ] || fail not_found "$P_IDENT"
+}
+
+# The subnet and the DHCP pool. Sets ADDR, PLEN, NETADDR, MASK.
+check_subnet() {
+	local size off out
+	ADDR=${P_SUBNET%/*}
+	PLEN=${P_SUBNET#*/}
+	[ "$ADDR" != "$P_SUBNET" ] && is_ipv4 "$ADDR" && is_uint "$PLEN" || fail invalid_args subnet
+	[ "$PLEN" -ge 16 ] && [ "$PLEN" -le 30 ] || fail invalid_args subnet
+	NETADDR=$(net_of "$ADDR" "$PLEN")
+	MASK=$(plen_mask "$PLEN")
+	size=$((1 << (32 - PLEN)))
+	split4 "$ADDR"
+	off=$(((S3 * 256 + S4) % size))
+	[ "$off" -ge 1 ] && [ "$off" -le $((size - 2)) ] || fail invalid_args subnet
+	[ $((P_START + P_LIMIT)) -le $((size - 1)) ] || fail invalid_args dhcp_limit
+	if [ "$off" -ge "$P_START" ] && [ "$off" -lt $((P_START + P_LIMIT)) ]; then fail invalid_args dhcp_start; fi
+	if ! out=$(subnet_free "$NETADDR" "$PLEN"); then fail subnet_overlap "$out"; fi
+}
+
+# Names, table and priorities must be free. What is ours already (a run that repeats) is not
+# a collision.
+check_names() {
+	local p s t cur bp bt r lk pr taken
+	taken=$(section_list | while read -r p s t; do
+		cur=$(uci -q get "$p.$s" 2>/dev/null)
+		[ -z "$cur" ] || [ "$cur" = "$t" ] || echo "$p.$s"
+	done)
+	[ -z "$taken" ] || fail name_taken "$(echo "$taken" | sed -n 1p)"
+	bp=$(uci -q get ziti.main.bypass_priority 2>/dev/null)
+	bt=$(uci -q get ziti.main.bypass_table 2>/dev/null)
+	is_uint "$bp" || bp=100
+	is_uint "$bt" || bt=1890
+	[ "$bp" -ge 70 ] || fail priority_taken ziti.main.bypass_priority
+	[ "$TABLE" -lt "$bt" ] || [ "$TABLE" -gt $((bt + 2)) ] || fail table_taken ziti.main.bypass_table
+	for r in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.=]*\)=rule6\{0,1\}$/\1/p'); do
+		case "$r" in ziti_wifi_rule*) continue ;; esac
+		pr=$(uci -q get "network.$r.priority" 2>/dev/null)
+		lk=$(uci -q get "network.$r.lookup" 2>/dev/null)
+		case "$pr" in 60|61|62|63) fail priority_taken "network.$r" ;; esac
+		case "$lk" in "$TABLE"|"$TABLE_NAME") fail table_taken "network.$r" ;; esac
+	done
+	for r in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.=]*\)=route6\{0,1\}$/\1/p'); do
+		[ "$r" != ziti_wifi_route ] || continue
+		case "$(uci -q get "network.$r.table" 2>/dev/null)" in "$TABLE"|"$TABLE_NAME") fail table_taken "network.$r" ;; esac
+	done
+	# Rules that something else put into the kernel. Ours are there when our sections are.
+	if ! net_exists; then
+		for pr in 60 61 62 63; do
+			[ -z "$(ip -N rule show priority "$pr" 2>/dev/null)" ] || fail priority_taken "$pr"
+		done
+		if ip -N rule show 2>/dev/null | grep -q "lookup $TABLE\$"; then fail table_taken "$TABLE"; fi
+	fi
+	return 0
+}
+
+# Does the Wi-Fi software of the router do what the encryption needs?
+check_wpad() {
+	command -v hostapd >/dev/null 2>&1 || fail no_wpad -
+	case "$P_ENC" in
+		sae|sae-mixed) wpad_has sae || fail no_sae sae ;;
+		owe) wpad_has owe || fail no_sae owe ;;
+	esac
+}
+
+# BANDS_USE: "<band>:<radio>" per band that gets an access point.
+BANDS_USE=
+WARNINGS=
+check_radios() {
+	local b explicit want prefer asked=0 off=0
+	BANDS_USE=
+	WARNINGS=
+	want=$P_BANDS
+	if [ -z "$want" ]; then want="2g 5g"; else asked=1; fi
+	for b in $want; do
+		prefer=
+		explicit=
+		case "$b" in
+			2g) explicit=$P_RADIO_2G; prefer=$O_RADIO_2G ;;
+			5g) explicit=$P_RADIO_5G; prefer=$O_RADIO_5G ;;
+		esac
+		if [ -n "$explicit" ]; then
+			[ "$(uci -q get "wireless.$explicit" 2>/dev/null)" = wifi-device ] && [ "$(radio_band "$explicit")" = "$b" ] \
+				|| fail invalid_args "radio_$b"
+			prefer=$explicit
+		fi
+		pick_radio "$b" "$prefer" "$explicit"
+		case "$RADIO_STATE" in
+			ok) BANDS_USE="$BANDS_USE $b:$PICKED" ;;
+			off)
+				off=1
+				[ "$asked" = 0 ] || fail radio_off "$b"
+				WARNINGS="$WARNINGS
+warning radio_off $b" ;;
+			*)
+				WARNINGS="$WARNINGS
+warning no_radio $b" ;;
+		esac
+	done
+	BANDS_USE=${BANDS_USE# }
+	if [ -z "$BANDS_USE" ]; then
+		if [ "$off" = 1 ]; then fail radio_off -; else fail no_radio -; fi
+	fi
+}
+
+# ---- what apply writes ----
+# One function per file; each prints what the file should hold (see want_*).
+render_wireless() {
+	local tok band radio sec dis=0 keep=
+	[ "$P_ENABLED" = 1 ] || dis=1
+	for tok in $BANDS_USE; do
+		band=${tok%%:*}
+		radio=${tok#*:}
+		sec=ziti_wifi_$band
+		keep="$keep $sec"
+		want_sec wireless "$sec" wifi-iface
+		want_opt "wireless.$sec" device "$radio"
+		want_opt "wireless.$sec" mode ap
+		want_opt "wireless.$sec" ifname "$sec"
+		want_opt "wireless.$sec" network "$PKG"
+		want_opt "wireless.$sec" ssid "$P_SSID"
+		want_opt "wireless.$sec" encryption "$P_ENC"
+		want_key "wireless.$sec" "$P_KEY"
+		want_opt "wireless.$sec" isolate "$P_ISOLATE"
+		want_opt "wireless.$sec" hidden "$P_HIDDEN"
+		if [ -n "$P_MAXASSOC" ]; then want_opt "wireless.$sec" maxassoc "$P_MAXASSOC"; else want_none "wireless.$sec" maxassoc; fi
+		if [ -n "$P_DTIM" ]; then want_opt "wireless.$sec" dtim_period "$P_DTIM"; else want_none "wireless.$sec" dtim_period; fi
+		if [ -n "$P_W" ]; then want_opt "wireless.$sec" ieee80211w "$P_W"; else want_none "wireless.$sec" ieee80211w; fi
+		if [ -n "$P_K" ]; then want_opt "wireless.$sec" ieee80211k "$P_K"; else want_none "wireless.$sec" ieee80211k; fi
+		if [ -n "$P_V" ]; then want_opt "wireless.$sec" bss_transition "$P_V"; else want_none "wireless.$sec" bss_transition; fi
+		want_opt "wireless.$sec" disabled "$dis"
+	done
+	want_ours_gone wireless "$keep"
+}
+
+# The address has its own routing table. Rules 60 and 62 name the source and are static;
+# 61, 63 and the IPv6 rule name the bridge and exist while the interface is up. The last ones
+# make a missing route mean no way out, never WAN. "unreachable" tells the device so at once.
+# "blackhole" is silent: it catches a device with an address of its own choice, and the
+# router's answer to such an address, with the start of the packet inside, would go to WAN.
+render_network() {
+	want_sec network ziti_wifi_device device
+	want_opt network.ziti_wifi_device name "$BRIDGE"
+	want_opt network.ziti_wifi_device type bridge
+	want_opt network.ziti_wifi_device bridge_empty 1
+	want_opt network.ziti_wifi_device ipv6 0
+	want_sec network "$PKG" interface
+	want_opt "network.$PKG" device "$BRIDGE"
+	want_opt "network.$PKG" proto static
+	want_opt "network.$PKG" ipaddr "$ADDR"
+	want_opt "network.$PKG" netmask "$MASK"
+	want_opt "network.$PKG" delegate 0
+	want_sec network ziti_wifi_rule_src rule
+	want_opt network.ziti_wifi_rule_src src "$NETADDR/$PLEN"
+	want_opt network.ziti_wifi_rule_src lookup "$TABLE"
+	want_opt network.ziti_wifi_rule_src priority 60
+	want_sec network ziti_wifi_rule_in rule
+	want_opt network.ziti_wifi_rule_in in "$PKG"
+	want_opt network.ziti_wifi_rule_in lookup "$TABLE"
+	want_opt network.ziti_wifi_rule_in priority 61
+	want_sec network ziti_wifi_rule_in_dead rule
+	want_opt network.ziti_wifi_rule_in_dead in "$PKG"
+	want_opt network.ziti_wifi_rule_in_dead action blackhole
+	want_opt network.ziti_wifi_rule_in_dead priority 63
+	want_sec network ziti_wifi_rule_src_dead rule
+	want_opt network.ziti_wifi_rule_src_dead src "$NETADDR/$PLEN"
+	want_opt network.ziti_wifi_rule_src_dead action unreachable
+	want_opt network.ziti_wifi_rule_src_dead priority 62
+	want_sec network ziti_wifi_rule6_dead rule6
+	want_opt network.ziti_wifi_rule6_dead in "$PKG"
+	want_opt network.ziti_wifi_rule6_dead action blackhole
+	want_opt network.ziti_wifi_rule6_dead priority 60
+	# The connected route inside the table, so replies reach the clients.
+	want_sec network ziti_wifi_route route
+	want_opt network.ziti_wifi_route interface "$PKG"
+	want_opt network.ziti_wifi_route target "$NETADDR/$PLEN"
+	want_opt network.ziti_wifi_route table "$TABLE"
+}
+
+# The pool is served by the router's own dnsmasq; no dnsmasq section is touched.
+render_dhcp() {
+	want_sec dhcp "$PKG" dhcp
+	want_opt "dhcp.$PKG" interface "$PKG"
+	want_opt "dhcp.$PKG" start "$P_START"
+	want_opt "dhcp.$PKG" limit "$P_LIMIT"
+	want_opt "dhcp.$PKG" leasetime "$P_LEASE"
+	want_opt "dhcp.$PKG" dhcpv4 server
+	want_opt "dhcp.$PKG" force 1
+	want_opt "dhcp.$PKG" ra disabled
+	want_opt "dhcp.$PKG" dhcpv6 disabled
+	want_opt "dhcp.$PKG" ndp disabled
+	want_list "dhcp.$PKG" dhcp_option "6,$ADDR"
+}
+
+# Both zones and both forwardings exist in every mode, so a change of the mode never
+# touches the firewall. Which device carries the traffic is decided by the routing table.
+# No forwarding to wan or lan, and the zone is never added to ziti.main.source_zones.
+render_firewall() {
+	want_sec firewall ziti_wifi_zone zone
+	want_opt firewall.ziti_wifi_zone name "$ZONE"
+	want_list firewall.ziti_wifi_zone device "$BRIDGE"
+	want_opt firewall.ziti_wifi_zone input REJECT
+	want_opt firewall.ziti_wifi_zone output ACCEPT
+	want_opt firewall.ziti_wifi_zone forward DROP
+	want_opt firewall.ziti_wifi_zone masq 0
+	want_sec firewall ziti_wifi_rule_dhcp rule
+	want_opt firewall.ziti_wifi_rule_dhcp name 'Ziti Wi-Fi: DHCP'
+	want_opt firewall.ziti_wifi_rule_dhcp src "$ZONE"
+	want_opt firewall.ziti_wifi_rule_dhcp proto udp
+	want_opt firewall.ziti_wifi_rule_dhcp dest_port 67
+	want_opt firewall.ziti_wifi_rule_dhcp family ipv4
+	want_opt firewall.ziti_wifi_rule_dhcp target ACCEPT
+	want_sec firewall ziti_wifi_redirect_dns redirect
+	want_opt firewall.ziti_wifi_redirect_dns name 'Ziti Wi-Fi: DNS only through Ziti'
+	want_opt firewall.ziti_wifi_redirect_dns src "$ZONE"
+	want_list firewall.ziti_wifi_redirect_dns proto tcp udp
+	want_opt firewall.ziti_wifi_redirect_dns src_dport 53
+	want_opt firewall.ziti_wifi_redirect_dns dest_port "$DNS_PORT"
+	want_opt firewall.ziti_wifi_redirect_dns target DNAT
+	render_dns_rules
+	want_sec firewall ziti_wifi_tunnel_zone zone
+	want_opt firewall.ziti_wifi_tunnel_zone name "$TUN_ZONE"
+	want_list firewall.ziti_wifi_tunnel_zone device "$TUN"
+	want_opt firewall.ziti_wifi_tunnel_zone input REJECT
+	want_opt firewall.ziti_wifi_tunnel_zone output ACCEPT
+	want_opt firewall.ziti_wifi_tunnel_zone forward REJECT
+	want_opt firewall.ziti_wifi_tunnel_zone masq 1
+	want_opt firewall.ziti_wifi_tunnel_zone mtu_fix 1
+	want_sec firewall ziti_wifi_forwarding forwarding
+	want_opt firewall.ziti_wifi_forwarding src "$ZONE"
+	want_opt firewall.ziti_wifi_forwarding dest "$TUN_ZONE"
+	want_sec firewall ziti_wifi_forwarding_main forwarding
+	want_opt firewall.ziti_wifi_forwarding_main src "$ZONE"
+	want_opt firewall.ziti_wifi_forwarding_main dest ziti
+}
+
+# The questions of the Wi-Fi's own DNS leave the router only through a tunnel device. The
+# routing rules see to that already; this holds when they are gone. The order counts: the rule
+# that refuses is the last one, so if one of the three is missing, all three are made anew.
+render_dns_rules() {
+	local s n=0
+	for s in main own dead; do
+		if has_sec firewall "ziti_wifi_rule_dns_$s" rule; then n=$((n + 1)); fi
+	done
+	if [ "$n" = 1 ] || [ "$n" = 2 ]; then
+		for s in main own dead; do want_gone firewall "ziti_wifi_rule_dns_$s" rule; done
+	fi
+	dns_rule main 'Ziti Wi-Fi: DNS into the main tunnel' ACCEPT "$MAIN_TUN"
+	dns_rule own 'Ziti Wi-Fi: DNS into its own tunnel' ACCEPT "$TUN"
+	dns_rule dead 'Ziti Wi-Fi: no DNS past Ziti' REJECT ''
+}
+# dns_rule <name> <title> <target> <device or nothing>. Without src and dest the rule is about
+# what the router itself sends.
+dns_rule() {
+	local s=firewall.ziti_wifi_rule_dns_$1
+	want_sec firewall "ziti_wifi_rule_dns_$1" rule
+	want_opt "$s" name "$2"
+	want_opt "$s" family ipv4
+	want_list "$s" proto tcp udp
+	want_opt "$s" src_ip "$ADDR"
+	want_opt "$s" dest_port 53
+	if [ -n "$4" ]; then
+		want_opt "$s" direction out
+		want_opt "$s" device "$4"
+	fi
+	want_opt "$s" target "$3"
+}
+
+render_wifi_file() {
+	want_sec "$PKG" "$PKG" network
+	want_opt "$PKG.$PKG" schema 1
+	want_opt "$PKG.$PKG" enabled "$P_ENABLED"
+	want_opt "$PKG.$PKG" identity "$P_IDENT"
+	if [ "$P_DNS_SET" = 1 ]; then
+		# An empty list cannot be kept in UCI: one empty item means "no public resolver".
+		if [ -n "$P_DNS" ]; then
+			# shellcheck disable=SC2086 # a list of addresses
+			want_list "$PKG.$PKG" dns_public $P_DNS
+		else
+			want_list "$PKG.$PKG" dns_public ''
+		fi
+	else
+		want_none "$PKG.$PKG" dns_public
+	fi
+}
+
+# Staging goes to the private directory; nothing is live until the commits.
+stage_all() {
+	new_delta || { err apply_failed stage; return 1; }
+	wifi_file
+	stage_pkg "$PKG" render_wifi_file || { err apply_failed "stage_$PKG"; return 1; }
+	stage_pkg firewall render_firewall || { err apply_failed stage_firewall; return 1; }
+	stage_pkg network render_network || { err apply_failed stage_network; return 1; }
+	stage_pkg dhcp render_dhcp || { err apply_failed stage_dhcp; return 1; }
+	stage_pkg wireless render_wireless || { err apply_failed stage_wireless; return 1; }
+}
+
+# ---- reloads and checks that a step worked ----
+reload_firewall() {
+	if command -v fw4 >/dev/null 2>&1 && ! fw4 -q check >/dev/null 2>&1; then
+		err apply_failed firewall_check
+		return 1
+	fi
+	fw_reload
+	return 0
+}
+fw_reload() { /etc/init.d/firewall reload >/dev/null 2>&1; }
+reload_network() { ubus call network reload >/dev/null 2>&1; return 0; }
+reload_dnsmasq() { /etc/init.d/dnsmasq reload >/dev/null 2>&1; return 0; }
+
+# The network never carries a packet without its protection: the zone drops forwarding, and
+# the last rules refuse. Looked at before the access point comes up.
+protection_ok() {
+	# Without -N, which prints the kind of a rule as a number too.
+	ip -4 rule show priority 62 2>/dev/null | grep -q unreachable || return 1
+	ip -4 rule show priority 63 2>/dev/null | grep -q blackhole || return 1
+	ip -6 rule show priority 60 2>/dev/null | grep -q blackhole || return 1
+	# With its rule, not only by name: a reload of the firewall can leave an empty chain.
+	nft list chain inet fw4 "forward_$ZONE" 2>/dev/null | grep -q "drop_to_$ZONE"
+}
+# On the air: the interface has a carrier once hostapd sends beacons. The status of
+# network.wireless is no proof: it lists the access point, and says that the radio is up, also
+# when hostapd has refused it.
+ap_up() { [ "$(cat "$SYSNET/$1/operstate" 2>/dev/null)" = up ]; }
+# May radio $1 have to listen for radar first (channels 52 to 144, or a channel it picks by
+# itself)? That takes one minute, on some channels ten, and nothing is wrong meanwhile.
+radar_channel() {
+	local c
+	c=$(uci -q get "wireless.$1.channel" 2>/dev/null)
+	case "$c" in ''|auto) return 0 ;; esac
+	is_uint "$c" && [ "$c" -ge 52 ] && [ "$c" -le 144 ]
+}
+dns_up() {
+	if command -v netstat >/dev/null 2>&1; then
+		netstat -lnu 2>/dev/null | grep -q ":$DNS_PORT "
+	else
+		[ -n "$(dns_pids)" ]
+	fi
+}
+# Are there other, enabled access points on radio $1? Then the radio may be at its limit.
+radio_shared() {
+	local s
+	for s in $(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+		case "$s" in ziti_wifi_*) continue ;; esac
+		[ "$(uci -q get "wireless.$s.device" 2>/dev/null)" = "$1" ] || continue
+		[ "$(uci -q get "wireless.$s.disabled" 2>/dev/null)" = 1 ] || return 0
+	done
+	return 1
+}
+
+verify_aps() {
+	local tok band radio
+	for tok in $BANDS_USE; do
+		band=${tok%%:*}
+		radio=${tok#*:}
+		wait_for "$AP_WAIT" ap_up "ziti_wifi_$band" && continue
+		if [ "$band" = 5g ] && [ -e "$SYSNET/ziti_wifi_5g" ] && radar_channel "$radio"; then
+			WARNINGS="$WARNINGS
+warning radar_wait 5g"
+			continue
+		fi
+		if radio_shared "$radio"; then err ap_limit "$radio"; else err apply_failed "ap_$band"; fi
+		return 1
+	done
+}
+
+# ---- create and remove ----
+# 0 during a rollback: it puts the files back and waits for nothing.
+VERIFY=1
+# Progress for the page. A rollback is one step, whatever it does.
+step() { [ "$VERIFY" = 0 ] || echo "step $1"; }
+# Order: firewall first (the zone exists before the bridge), then network and DHCP, then
+# the service, and only after the protection is seen in place the wireless sections, so the
+# name of the network appears last. Nothing but what changed is committed or reloaded.
+create_network() {
+	local fwc=0 netc=0 dhc=0 wlc=0 sfc=0
+	step check
+	stage_all || return 1
+	has_changes firewall && fwc=1
+	has_changes network && netc=1
+	has_changes dhcp && dhc=1
+	has_changes wireless && wlc=1
+	has_changes "$PKG" && sfc=1
+	if [ "$sfc" = 1 ]; then commit_pkg "$PKG" || return 1; fi
+	if [ "$fwc" = 1 ]; then
+		step firewall
+		commit_pkg firewall || return 1
+		reload_firewall || return 1
+	fi
+	if [ "$netc$dhc" != 00 ]; then step network; fi
+	if [ "$netc" = 1 ]; then commit_pkg network || return 1; fi
+	if [ "$dhc" = 1 ]; then commit_pkg dhcp || return 1; fi
+	[ "$netc$dhc" = 00 ] || reload_network
+	[ "$dhc" = 0 ] || reload_dnsmasq
+	step service
+	"$INIT" enable >/dev/null 2>&1
+	"$INIT" reload >/dev/null 2>&1
+	if [ "$VERIFY" = 1 ] && [ "$P_ENABLED" = 1 ] && [ "$fwc$netc$dhc$wlc" != 0000 ]; then
+		wait_for "$UP_WAIT" protection_ok || { err apply_failed protection_missing; return 1; }
+	fi
+	if [ "$wlc" = 1 ]; then
+		step wireless
+		commit_pkg wireless || return 1
+		reload_network
+	fi
+	if [ "$VERIFY" = 1 ] && [ "$P_ENABLED" = 1 ] && [ "$fwc$netc$dhc$wlc" != 0000 ]; then
+		verify_aps || return 1
+		wait_for "$UP_WAIT" dns_up || { err apply_failed dns_not_running; return 1; }
+	fi
+	return 0
+}
+
+# Remove what is ours in package $1 and say with the return value what happened: 0 removed
+# something, 1 nothing was there, 2 could not.
+drop_pkg() {
+	new_delta || return 2
+	stage_pkg "$1" want_ours_gone "$1"
+	has_changes "$1" || return 1
+	commit_pkg "$1" || return 2
+}
+
+# The reverse order of create: the name of the network first, the firewall last, so the
+# network never outlives its protection. Parts already gone are skipped; a run with
+# nothing to do reloads nothing. Needs the lock.
+remove_network() {
+	local r net=0
+	"$INIT" stop >/dev/null 2>&1
+	drop_pkg wireless; r=$?
+	[ "$r" != 2 ] || return 1
+	[ "$r" != 0 ] || reload_network
+	drop_pkg dhcp; r=$?
+	[ "$r" != 2 ] || return 1
+	[ "$r" != 0 ] || reload_dnsmasq
+	drop_pkg network; r=$?
+	[ "$r" != 2 ] || return 1
+	[ "$r" != 0 ] || net=1
+	[ "$net" = 0 ] || reload_network
+	drop_pkg firewall; r=$?
+	[ "$r" != 2 ] || return 1
+	[ "$r" != 0 ] || fw_reload
+	# Nothing of ours stays in the table; the second tunneler is down, its device is gone.
+	ip route flush table "$TABLE" >/dev/null 2>&1
+	drop_leftovers
+	rm -rf "${RUN:?}/state"
+	return 0
+}
+# What the router's own services leave of a network that is gone. "fw4 reload" empties its
+# table but keeps the chains of a removed zone; only chains without a rule are taken. The
+# start of an access point leaves files with its name.
+drop_leftovers() {
+	local c
+	for c in $(nft list table inet fw4 2>/dev/null \
+		| awk '$1 == "chain" && $2 ~ /_ziti_wifi(_tunnel)?$/ { c = $2; getline; if ($1 == "}") print c }'); do
+		nft delete chain inet fw4 "$c" 2>/dev/null
+	done
+	wait_for 10 no_aps
+	rm -f "$HOSTAPD_RUN"/hostapd-ziti_wifi_2g.* "$HOSTAPD_RUN"/hostapd-ziti_wifi_5g.*
+}
+no_aps() { [ ! -e "$SYSNET/ziti_wifi_2g" ] && [ ! -e "$SYSNET/ziti_wifi_5g" ]; }
+
+# The subnet of the old settings, for the rollback: its values were good once, so only the
+# derived names are set.
+derive_subnet() {
+	ADDR=${P_SUBNET%/*}
+	PLEN=${P_SUBNET#*/}
+	NETADDR=$(net_of "$ADDR" "$PLEN")
+	MASK=$(plen_mask "$PLEN")
+}
+
+# The network is gone: the identity is no longer in use, so it can be deleted on the
+# Identities page. The file of settings stays for the next network.
+reset_settings() {
+	wifi_file
+	new_delta
+	stage_pkg "$PKG" want_reset
+	if has_changes "$PKG"; then commit_pkg "$PKG" || return 1; fi
+	return 0
+}
+want_reset() {
+	want_sec "$PKG" "$PKG" network
+	want_opt "$PKG.$PKG" schema 1
+	want_opt "$PKG.$PKG" enabled 1
+	want_opt "$PKG.$PKG" identity ''
+	want_none "$PKG.$PKG" dns_public
+}
+
+# After a failed run: the settings from before, or no network at all when there was none.
+# Says what it did on a line of its own.
+rollback() {
+	VERIFY=0
+	if [ "$O_EXISTS" = 1 ]; then
+		use_current
+		derive_subnet
+		if create_network; then echo "rolled_back previous_settings"; return 0; fi
+	fi
+	if remove_network; then
+		reset_settings
+		echo "rolled_back network_removed"
+	else
+		echo "rolled_back incomplete"
+	fi
+}
+
+# ---- commands ----
+cmd_apply() {
+	local code detail before after s
+	[ -n "${1:-}" ] || fail invalid_args params_file
+	PARAMS_FILE=$1
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP
+	load_params "$1"
+	lock || fail busy lock
+	load_current
+	keep_current
+	check_form
+	[ "$(router_choice)" != unset ] || fail router_choice_needed -
+	check_subnet
+	check_radios
+	check_names
+	check_wpad
+	[ "$P_ENABLED" = 0 ] || check_memory "$P_IDENT"
+	busy_check || fail busy staged
+	before=$(ours_present)
+	if ! create_network; then
+		code=$ERR_CODE
+		detail=$ERR_DETAIL
+		step rollback
+		rollback
+		fail "$code" "$detail"
+	fi
+	after=$(ours_present)
+	echo "$after" | while read -r s; do
+		echo "$before" | grep -qxF "$s" || echo "created $s"
+	done
+	[ -z "$WARNINGS" ] || echo "$WARNINGS" | sed '/^$/d'
+	echo ok
+}
+
+cmd_teardown() {
+	local purge=0 before after s
+	if [ "${1:-}" = purge ]; then purge=1; FORCE=1; LOCK_WAIT=60; fi
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP
+	if ! lock; then
+		# Package removal goes on: a stuck run must not keep the package on the router.
+		[ "$purge" = 1 ] || fail busy lock
+		log "teardown: the lock is held; going on"
+	fi
+	# Nothing is half removed: unsaved edits of the user stop the run before the first change.
+	[ "$purge" = 1 ] || busy_check || fail busy staged
+	before=$(ours_present)
+	remove_network || fail busy "${ERR_DETAIL:-staged}"
+	after=$(ours_present)
+	for s in $before; do
+		case " $(echo "$after" | tr '
+' ' ') " in *" $s "*) ;; *) echo "removed $s" ;; esac
+	done
+	if [ "$purge" = 1 ]; then
+		rm -f "${CONF_DIR:?}/$PKG" /var/run/ziti-wifi-tunnel.pid
+		rm -rf /var/run/ziti-wifi-job /tmp/.ziti-wifi
+		# The lock is ours: release it before the directory goes.
+		if [ "$LOCKED" = 1 ]; then rm -rf "$LOCK"; LOCKED=0; fi
+		rm -rf "${RUN:?}"
+	else
+		reset_settings || fail busy "$PKG"
+	fi
+	echo ok
+}
+
+# The access points that exist are on or off ($1 is the value of disabled), the network too.
+want_aps_disabled() {
+	local b s
+	for b in 2g 5g; do
+		s=ziti_wifi_$b
+		has_sec wireless "$s" wifi-iface || continue
+		want_opt "wireless.$s" disabled "$1"
+	done
+}
+want_enabled() {
+	want_sec "$PKG" "$PKG" network
+	want_opt "$PKG.$PKG" enabled "$1"
+}
+want_identity() {
+	want_sec "$PKG" "$PKG" network
+	want_opt "$PKG.$PKG" identity "$1"
+}
+
+# A failed enable leaves the network off.
+enable_failed() {
+	new_delta
+	stage_pkg wireless want_aps_disabled 1
+	stage_pkg "$PKG" want_enabled 0
+	FORCE=1
+	commit_pkg wireless
+	commit_pkg "$PKG"
+	reload_network
+	"$INIT" reload >/dev/null 2>&1
+}
+
+cmd_set_enabled() {
+	local want="$1"
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP
+	net_exists || fail no_network -
+	lock || fail busy lock
+	busy_check || fail busy staged
+	[ "$want" = 0 ] || check_memory "$(wopt identity)"
+	wifi_file
+	new_delta
+	stage_pkg "$PKG" want_enabled "$want"
+	stage_pkg wireless want_aps_disabled "$((1 - want))"
+	# On: the service and the protection first, the name of the network last. Off: the other
+	# way round.
+	if [ "$want" = 1 ]; then
+		if has_changes "$PKG"; then commit_pkg "$PKG" || fail busy "$PKG"; fi
+		"$INIT" reload >/dev/null 2>&1
+		if ! wait_for "$UP_WAIT" protection_ok; then
+			enable_failed
+			fail apply_failed protection_missing
+		fi
+		if has_changes wireless; then
+			commit_pkg wireless || fail busy wireless
+			reload_network
+		fi
+	else
+		if has_changes wireless; then
+			commit_pkg wireless || fail busy wireless
+			reload_network
+		fi
+		if has_changes "$PKG"; then commit_pkg "$PKG" || fail busy "$PKG"; fi
+		"$INIT" reload >/dev/null 2>&1
+	fi
+	echo ok
+}
+
+cmd_set_identity() {
+	local id="${1:-}" old
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP
+	net_exists || fail no_network -
+	if [ -n "$id" ]; then
+		valid_id "$id" || fail invalid_args identity
+		[ -s "$IDENT_DIR/$id.json" ] || fail not_found "$id"
+		[ "$(router_choice)" != unset ] || fail router_choice_needed -
+	fi
+	lock || fail busy lock
+	if user_staged "$PKG"; then fail busy "$PKG"; fi
+	old=$(wopt identity)
+	# A network that is off starts nothing now; turning it on checks the memory.
+	[ -z "$id" ] || [ "$(wopt enabled)" = 0 ] || check_memory "$id"
+	wifi_file
+	new_delta
+	stage_pkg "$PKG" want_identity "$id"
+	if has_changes "$PKG"; then commit_pkg "$PKG" || fail busy "$PKG"; fi
+	# The service works out the mode again: process, default route, resolver. No firewall
+	# change: both zones always exist.
+	if ! "$INIT" reload >/dev/null 2>&1; then
+		new_delta
+		stage_pkg "$PKG" want_identity "$old"
+		commit_pkg "$PKG"
+		"$INIT" reload >/dev/null 2>&1
+		fail reload_failed -
+	fi
+	echo ok
+}
+
+cmd_mode() { mode_of "$(wopt identity)"; }
+
+# The default route of table 1910 in shared mode: everything that is not a service enters
+# ziti0 and is refused there. Any other mode must not have it: the Wi-Fi would then reach
+# what the router's identity intercepts. 0: done, or nothing to do. 1: the device is
+# there but not up yet; the hotplug script tries again.
+cmd_route() {
+	local ident
+	ident=$(wopt identity)
+	if [ "$(mode_of "$ident")" = shared ] && net_exists && [ "$(wopt enabled)" != 0 ] && ident_ok "$ident"; then
+		ip link show dev "$MAIN_TUN" >/dev/null 2>&1 || return 0
+		ip route replace default dev "$MAIN_TUN" table "$TABLE" metric 10 >/dev/null 2>&1 || return 1
+		return 0
+	fi
+	ip route del default dev "$MAIN_TUN" table "$TABLE" >/dev/null 2>&1
+	return 0
+}
+
+# What the init script starts. The second tunneler runs only for an identity of its own,
+# whose file exists and is not held by another process.
+cmd_plan() {
+	local exists=0 enabled mode ident addr resolver dns file='' tunnel=0 reason='' running=0
+	net_exists && exists=1
+	enabled=$(wopt enabled)
+	[ "$enabled" = 0 ] || enabled=1
+	ident=$(wopt identity)
+	mode=$(mode_of "$ident")
+	addr=$(uci -q get "network.$PKG.ipaddr" 2>/dev/null)
+	[ -n "$addr" ] || addr=${DEFAULT_SUBNET%/*}
+	resolver=$RESOLVER_OWN
+	[ "$mode" != shared ] || resolver=$RESOLVER_SHARED
+	dns=$(effective_dns "$mode")
+	if [ "$mode" = own ]; then
+		file=$IDENT_DIR/$ident.json
+		if ! ident_ok "$ident"; then reason=identity_missing
+		elif file_held "$file"; then reason=file_in_use
+		else tunnel=1; fi
+	fi
+	[ "$exists$enabled" = 11 ] || tunnel=0
+	[ -z "$(tunnel_pids)" ] || running=1
+	printf 'exists=%s\nenabled=%s\nmode=%s\naddr=%s\nresolver=%s\ndns=%s\nfile=%s\ntunnel=%s\nrunning=%s\nreason=%s\n' \
+		"$exists" "$enabled" "$mode" "$addr" "$resolver" "$dns" "$file" "$tunnel" "$running" "$reason"
+}
+
+# ---- check and status ----
+CHK=
+chk() {
+	[ -z "$CHK" ] || CHK="$CHK,"
+	[ "${2:--}" != - ] || set -- "$1" ''
+	CHK="$CHK{\"code\":\"$(json_str "$1")\",\"arg\":\"$(json_str "${2:-}")\"}"
+}
+
+# What is missing, what was changed by hand, what does not work. Reports; repairs nothing.
+collect_checks() {
+	local p s t seen ident mode b dev z zs src dest d i found gone
+	CHK=
+	seen=$(ours_present)
+	ident=$(wopt identity)
+	mode=$(mode_of "$ident")
+	if [ -n "$seen" ]; then
+		gone=$(section_list | while read -r p s t; do
+			if [ "$s" = ziti_wifi_2g ] || [ "$s" = ziti_wifi_5g ]; then continue; fi
+			[ "$(uci -q get "$p.$s" 2>/dev/null)" = "$t" ] || echo "$p.$s"
+		done)
+		for s in $gone; do chk missing "$s"; done
+		found=0
+		for b in 2g 5g; do
+			s=ziti_wifi_$b
+			has_sec wireless "$s" wifi-iface || continue
+			found=1
+			dev=$(uci -q get "wireless.$s.device" 2>/dev/null)
+			if [ "$(uci -q get "wireless.$dev" 2>/dev/null)" != wifi-device ]; then chk no_radio "$b"
+			elif radio_off "$dev"; then chk radio_off "$b"; fi
+			[ "$(uci -q get "wireless.$s.network" 2>/dev/null)" = "$PKG" ] || chk ap_attached_elsewhere "$s"
+		done
+		[ "$found" = 1 ] || chk missing wireless
+		# Other zones that hold the bridge, and dnsmasq that leaves it out.
+		for z in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'); do
+			case "$z" in ziti_wifi_zone|ziti_wifi_tunnel_zone) continue ;; esac
+			zs="$(uci -q get "firewall.$z.device" 2>/dev/null) $(uci -q get "firewall.$z.network" 2>/dev/null)"
+			case " $zs " in *" $BRIDGE "*|*" $PKG "*) chk foreign_zone "$z" ;; esac
+		done
+		for d in $(uci -q show dhcp 2>/dev/null | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p'); do
+			i=$(uci -q get "dhcp.$d.interface" 2>/dev/null)
+			if [ -n "$i" ]; then
+				case " $i " in *" $BRIDGE "*|*" $PKG "*) ;; *) chk dnsmasq_excludes interface ;; esac
+			fi
+			case " $(uci -q get "dhcp.$d.notinterface" 2>/dev/null) " in *" $BRIDGE "*|*" $PKG "*) chk dnsmasq_excludes notinterface ;; esac
+		done
+		for z in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.=]*\)=forwarding$/\1/p'); do
+			src=$(uci -q get "firewall.$z.src" 2>/dev/null)
+			dest=$(uci -q get "firewall.$z.dest" 2>/dev/null)
+			[ "$src" = "$ZONE" ] || continue
+			case "$dest" in "$TUN_ZONE"|ziti) ;; *) chk foreign_forwarding "$dest" ;; esac
+		done
+		case " $(uci -q get ziti.main.source_zones 2>/dev/null) " in *" $ZONE "*) chk in_source_zones - ;; esac
+		if [ "$(wopt enabled)" != 0 ]; then
+			ip link show dev "$BRIDGE" >/dev/null 2>&1 || chk bridge_missing -
+		fi
+		case "$mode" in
+			none) chk no_identity - ;;
+			router_choice_needed) chk router_choice_needed - ;;
+			*) ident_ok "$ident" || chk identity_missing "$ident" ;;
+		esac
+		if [ "$(wopt enabled)" != 0 ] && ident_ok "$ident"; then
+			case "$mode" in
+				own)
+					[ -n "$(tunnel_pids)" ] || chk tunnel_not_running - ;;
+				shared)
+					if ip link show dev "$MAIN_TUN" >/dev/null 2>&1 \
+						&& [ -z "$(ip -N route show default dev "$MAIN_TUN" table "$TABLE" 2>/dev/null)" ]; then
+						chk default_route_missing -
+					fi ;;
+			esac
+			case "$mode" in own|shared) [ -n "$(dns_pids)" ] || chk dns_not_running - ;; esac
+		fi
+	fi
+}
+
+cmd_check() {
+	trap cleanup EXIT
+	collect_checks
+	printf '[%s]\n' "$CHK"
+}
+
+# Count the routes the identity gives this network and see whether one is an exit.
+# Own: the routes in table 1910 through the second tunnel. Shared: the routes of ziti0 in
+# the main table. The block route for the resolver range is not a service.
+route_facts() {
+	local dev="$1" table="$2" l n=0 exit=false
+	for l in $(ip -N -4 route show table "$table" dev "$dev" 2>/dev/null | awk '{print $1}'); do
+		case "$l" in
+			198.18.0.0/15|198.18.0.0/16|198.19.0.0/16) continue ;;
+			default|0.0.0.0/0|0.0.0.0/1|128.0.0.0/1) exit=true ;;
+		esac
+		n=$((n + 1))
+	done
+	ROUTES_N=$n
+	ROUTES_EXIT=$exit
+}
+
+# The name and the state of the identity in the process that carries it. The state words
+# are the guard's: stopped, no-connection, active.
+ident_facts() {
+	local file="$1" ipc="$2" running="$3" st dump block
+	IDENT_NAME=
+	IDENT_STATE=stopped
+	[ "$running" = 1 ] || return 0
+	st=$(mktemp) && dump=$(mktemp) || return 0
+	if [ -n "$ipc" ]; then
+		bounded "$st" 4 env "ZITI_IPC_DIR=$ipc" "$ZET" tunnel_status || : > "$st"
+		bounded "$dump" 4 env "ZITI_IPC_DIR=$ipc" "$ZET" dump || : > "$dump"
+	else
+		bounded "$st" 4 "$ZET" tunnel_status || : > "$st"
+		bounded "$dump" 4 "$ZET" dump || : > "$dump"
+	fi
+	IDENT_NAME=$(jsonfilter -i "$st" -e "@.Data.Identities[@.Identifier=\"$file\"].Name" 2>/dev/null)
+	block=$(jsonfilter -i "$dump" -e "@.Data.Dumps[\"$file\"]" 2>/dev/null)
+	[ -n "$block" ] || block=$(jsonfilter -i "$dump" -e "@.Data[\"$file\"]" 2>/dev/null)
+	case "$block" in
+		*'auth_state[FullyAuthenticated]'*'connected[Y]'*) IDENT_STATE=active ;;
+		*) IDENT_STATE=no-connection ;;
+	esac
+	rm -f "$st" "$dump"
+}
+
+cmd_status() {
+	local exists=false enabled ident mode rc rid rmode ssid enc bands b s hidden isolate maxassoc
+	local addr subnet dstart dlimit lease dns d first dev running ipc file name state apup
+	local dnsrun gstate routes_n=0 routes_exit=false identfile=false tunnel_up=false plen
+	trap cleanup EXIT
+	net_exists && exists=true
+	enabled=$(wopt enabled)
+	[ "$enabled" = 0 ] || enabled=1
+	ident=$(wopt identity)
+	mode=$(mode_of "$ident")
+	rc=$(router_choice)
+	rid=
+	case "$rc" in unset|none) rmode=$rc ;; *) rmode=id; rid=$rc ;; esac
+	bands=
+	ssid=; enc=; hidden=0; isolate=1; maxassoc=0
+	for b in 2g 5g; do
+		s=ziti_wifi_$b
+		has_sec wireless "$s" wifi-iface || continue
+		bands="$bands${bands:+,}\"$b\""
+		if [ -z "$ssid" ]; then
+			ssid=$(uci -q get "wireless.$s.ssid" 2>/dev/null)
+			enc=$(uci -q get "wireless.$s.encryption" 2>/dev/null)
+			hidden=$(uci -q get "wireless.$s.hidden" 2>/dev/null || echo 0)
+			isolate=$(uci -q get "wireless.$s.isolate" 2>/dev/null || echo 1)
+			maxassoc=$(uci -q get "wireless.$s.maxassoc" 2>/dev/null || echo 0)
+		fi
+	done
+	addr=$(uci -q get "network.$PKG.ipaddr" 2>/dev/null)
+	plen=$(mask_plen "$(uci -q get "network.$PKG.netmask" 2>/dev/null)")
+	subnet=
+	[ -z "$addr" ] || [ -z "$plen" ] || subnet=$addr/$plen
+	dstart=$(uci -q get "dhcp.$PKG.start" 2>/dev/null || echo 100)
+	dlimit=$(uci -q get "dhcp.$PKG.limit" 2>/dev/null || echo 150)
+	lease=$(uci -q get "dhcp.$PKG.leasetime" 2>/dev/null || echo 1h)
+	dns=
+	first=1
+	for d in $(effective_dns "$mode"); do
+		[ "$first" = 1 ] || dns="$dns,"
+		first=0
+		dns="$dns\"$(json_str "$d")\""
+	done
+	dev=; running=0; ipc=; file=
+	case "$mode" in
+		own)
+			dev=$TUN; ipc=$IPC_OWN; file=$IDENT_DIR/$ident.json
+			[ -z "$(tunnel_pids)" ] || running=1 ;;
+		shared)
+			dev=$MAIN_TUN; file=$IDENT_DIR/$ident.json
+			[ -z "$(main_pids)" ] || running=1 ;;
+	esac
+	if [ "$running" = 1 ] && [ -n "$dev" ] && ip link show dev "$dev" >/dev/null 2>&1; then tunnel_up=true; fi
+	# The name the guard keeps for an identity that is not loaded; then the live one.
+	name=
+	[ -z "$ident" ] || name=$(cat "$IDENT_DIR/$ident.name" 2>/dev/null)
+	[ -n "$name" ] || name=$ident
+	state=stopped
+	if [ -n "$file" ] && [ -s "$file" ]; then
+		identfile=true
+		ident_facts "$file" "$ipc" "$running"
+		state=$IDENT_STATE
+		case "$IDENT_NAME" in ''|/*) ;; *) name=$IDENT_NAME ;; esac
+		ROUTES_N=0
+		ROUTES_EXIT=false
+		case "$mode" in
+			own) route_facts "$TUN" "$TABLE" ;;
+			shared) route_facts "$MAIN_TUN" main ;;
+		esac
+		routes_n=$ROUTES_N
+		routes_exit=$ROUTES_EXIT
+	fi
+	apup=false
+	for b in 2g 5g; do ap_up "ziti_wifi_$b" && apup=true; done
+	dnsrun=false
+	[ -z "$(dns_pids)" ] || dnsrun=true
+	gstate=
+	if [ -x "$GUARD" ]; then
+		s=$(mktemp) && { bounded "$s" 5 "$GUARD" state; gstate=$(jsonfilter -i "$s" -e '@.state' 2>/dev/null); rm -f "$s"; }
+	fi
+	collect_checks
+	printf '{"installed":true,"network":{"exists":%s,"enabled":%s,"ssid":"%s","encryption":"%s","bands":[%s],"hidden":%s,"isolate":%s,"maxassoc":%s,"subnet":"%s","dhcp_start":%s,"dhcp_limit":%s,"dhcp_lease":"%s","ap_up":%s},' \
+		"$exists" "$([ "$enabled" = 1 ] && echo true || echo false)" "$(json_str "$ssid")" "$(json_str "$enc")" "$bands" \
+		"$([ "$hidden" = 1 ] && echo true || echo false)" "$([ "$isolate" = 1 ] && echo true || echo false)" \
+		"${maxassoc:-0}" "$(json_str "$subnet")" "$dstart" "$dlimit" "$(json_str "$lease")" "$apup"
+	printf '"identity":{"id":"%s","name":"%s","mode":"%s","state":"%s","file":%s},' \
+		"$(json_str "$ident")" "$(json_str "$name")" "$mode" "$state" "$identfile"
+	printf '"router":{"mode":"%s","id":"%s"},"tunnel":{"running":%s,"dev":"%s"},"dns":{"running":%s,"public":[%s]},' \
+		"$rmode" "$(json_str "$rid")" "$tunnel_up" "$dev" "$dnsrun" "$dns"
+	printf '"routes":{"count":%s,"exit":%s},"guard":{"state":"%s"},"checks":[%s]}\n' \
+		"$routes_n" "$routes_exit" "$(json_str "$gstate")" "$CHK"
+}
+
+# ZITI_WIFI_UCI_ONLY=1, for tests in a rootfs without netifd, procd, radios or hostapd: apply
+# and teardown check the request and commit the sections, and reload and start nothing.
+if [ "${ZITI_WIFI_UCI_ONLY:-}" = 1 ]; then
+	INIT=true
+	VERIFY=0
+	reload_firewall() { return 0; }
+	fw_reload() { return 0; }
+	reload_network() { return 0; }
+	reload_dnsmasq() { return 0; }
+	drop_leftovers() { return 0; }
+	check_wpad() { return 0; }
+	mem_available_kb() { :; }
+fi
+
+[ -z "${ZITI_WIFI_SOURCE_ONLY:-}" ] || return 0
+
+case "${1:-}" in
+	apply) cmd_apply "${2:-}" ;;
+	teardown) cmd_teardown "${2:-}" ;;
+	enable) cmd_set_enabled 1 ;;
+	disable) cmd_set_enabled 0 ;;
+	set-identity) cmd_set_identity "${2-}" ;;
+	check) cmd_check ;;
+	status) cmd_status ;;
+	mode) cmd_mode ;;
+	route) cmd_route ;;
+	plan) cmd_plan ;;
+	tunnel-pids) tunnel_pids ;;
+	*) echo "usage: ziti-wifi {apply <file>|teardown [purge]|enable|disable|set-identity <id>|check|status|mode|route|plan|tunnel-pids}" >&2; exit 2 ;;
+esac

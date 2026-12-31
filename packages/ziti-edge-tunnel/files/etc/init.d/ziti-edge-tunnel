@@ -7,6 +7,9 @@
 # there keeps runtime state across reboots. An id: only that file of the list, with its
 # runtime state in /etc/ziti/state/<id>/config.json. none: nothing, no process.
 # Autostart is the ordinary rc.d link: enable and disable.
+# This service is the main tunneler only. The Wi-Fi package (luci-app-ziti-wifi) may run a
+# second one of the same binary under another name, with its own service; nothing here
+# finds a process by name, so the two do not meet.
 
 START=99
 STOP=10

@@ -19,11 +19,13 @@
  #endif
  
  static int dns_miss_status = DNS_REFUSE;
-@@ -1683,6 +1695,8 @@
+@@ -1683,6 +1695,10 @@
      log_init(global_loop_ref, log_level, ziti_log_writer); // level from config file set below
      log_fn = ziti_log_writer;
  #else
-+    openlog("ziti-edge-tunnel", LOG_PID, LOG_DAEMON);
++    // A second tunneler names itself, so that the guard reads only the main one's lines.
++    const char *syslog_ident = getenv("ZITI_SYSLOG_IDENT");
++    openlog((syslog_ident != NULL && syslog_ident[0] != 0) ? syslog_ident : "ziti-edge-tunnel", LOG_PID, LOG_DAEMON);
 +    log_fn = syslog_log_writer;
      ziti_log_init(global_loop_ref, log_level, log_fn);
  #endif

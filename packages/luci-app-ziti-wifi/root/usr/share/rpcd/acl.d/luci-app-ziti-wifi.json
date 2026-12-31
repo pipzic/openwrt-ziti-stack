@@ -1,0 +1,17 @@
+{
+	"luci-app-ziti-wifi": {
+		"description": "Grant access to manage the OpenZiti Wi-Fi network via LuCI",
+		"read": {
+			"ubus": {
+				"ziti_wifi": [ "status", "config", "radios", "check", "job_status" ],
+				"ziti": [ "list_identities", "job_status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"ziti_wifi": [ "apply", "set_identity", "set_enabled", "delete" ],
+				"ziti": [ "enroll", "set_router_identity" ]
+			}
+		}
+	}
+}

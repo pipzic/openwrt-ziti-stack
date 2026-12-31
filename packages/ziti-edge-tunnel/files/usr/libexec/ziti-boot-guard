@@ -15,9 +15,12 @@
 #   identities          Print the identities and their state as JSON.
 #   enroll <jwt-file>   Enroll an identity: first line its id, second line "selected" when
 #                       it became the router's identity. Exit 7: choose one first.
-#   identity-choose <id|none>  Choose the one identity the router uses (or none).
+#   identity-choose <id|none>  Choose the one identity the router uses (or none). With the
+#                       Wi-Fi package installed it stops the Wi-Fi's own tunneler first and
+#                       reloads the Wi-Fi service after; exit 6: that reload failed.
 #   identity-set <id> <0|1>   Turn the router's identity off or on.
-#   identity-remove <id>      Delete an identity from the list.
+#   identity-remove <id>      Delete an identity from the list. Exit 4: the router uses it,
+#                       exit 5: the Wi-Fi network uses it.
 #   setup               Create the firewall zone and forwardings, apply the dnsmasq changes.
 #   uninstall           Undo the bypass, the blocking and exception rules and tables, the dnsmasq
 #                       changes and the firewall sections.
@@ -29,6 +32,10 @@ IDENT_DIR="/etc/ziti/identities"
 STATE_ROOT="/etc/ziti/state"
 INIT="/etc/init.d/ziti-edge-tunnel"
 ZET="ziti-edge-tunnel"
+# The Wi-Fi package (luci-app-ziti-wifi), when installed: its service and its script.
+WIFI_INIT="/etc/init.d/ziti-wifi"
+WIFI_SCRIPT="/usr/libexec/ziti-wifi/ziti-wifi"
+PROC_DIR="/proc"
 
 # Addresses for service names. dnsmasq rebind protection drops 100.64.0.0/10 answers,
 # but not this range, so it can stay on. The init script passes the same range.
@@ -72,7 +79,16 @@ cfg_wan_probes() { cfg_list watchdog_wan_probes "1.1.1.1 8.8.8.8 9.9.9.9 208.67.
 cfg_status_timeout() { cfg_num watchdog_status_timeout 4 1; }
 cfg_zones() { cfg_list source_zones "lan"; }
 
-tunnel_running() { pidof ziti-edge-tunnel >/dev/null 2>&1; }
+# The pids of the main tunneler. The Wi-Fi package runs the same binary under another name
+# (/usr/libexec/ziti-wifi/ziti-wifi-tunnel), and BusyBox pidof lists that process too.
+main_zet_pids() {
+	local p
+	for p in $(pidof ziti-edge-tunnel 2>/dev/null); do
+		[ -e "$PROC_DIR/$p/cmdline" ] || continue
+		grep -q 'ziti-wifi/ziti-wifi-tunnel' "$PROC_DIR/$p/cmdline" 2>/dev/null || echo "$p"
+	done
+}
+tunnel_running() { [ -n "$(main_zet_pids)" ]; }
 set_state() { echo "$1" > "$STATE_FILE"; }
 
 # Run a command with output to a file, killing it after $2 seconds. This router has
@@ -1821,6 +1837,7 @@ sync_pass() {
 # restarting, a new watchdog state, a new WAN route, changed settings, learned service
 # prefixes, or a fabric lookup result.
 sync_key() {
+	# The Wi-Fi package's tunneler runs as ziti-wifi-tunnel, so this matches the main one only.
 	pgrep -f "$ZET run"
 	tunnel_wanted && echo wanted
 	cat "$STATE_FILE" "$START_MARK" 2>/dev/null
@@ -1926,6 +1943,16 @@ cmd_watchdog() {
 # Control characters are dropped: JSON does not allow them raw.
 json_str() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
+# The identity the Wi-Fi network uses: its UCI option, read only while the package is
+# installed (/etc/config/ziti_wifi can outlive it and must not block anything). Empty if none.
+wifi_identity() {
+	[ -x "$WIFI_SCRIPT" ] || return 0
+	# An option left by a creation that was cut short, with no network, blocks nothing.
+	[ "$(uci -q get network.ziti_wifi 2>/dev/null)" = interface ] || return 0
+	uci -q get ziti_wifi.ziti_wifi.identity 2>/dev/null
+	return 0
+}
+
 # ident_name_save <id> <name>: keep the name for the time when the identity is not loaded and
 # the tunneler cannot tell it. It lies next to the identity file and goes with it.
 ident_name_save() {
@@ -1938,9 +1965,10 @@ ident_name_save() {
 }
 
 # Prints a JSON array of every file in the common list; "router" says whether the tunneler
-# loads it. The runtime file keeps names and on/off across stops.
+# loads it, "wifi" whether the Wi-Fi network uses it. The runtime file keeps names and
+# on/off across stops.
 identities_json() {
-	local status dump f id name active st first=1 running=0 file_status ctrl block rt loaded routed
+	local status dump f id name active st first=1 running=0 file_status ctrl block rt loaded routed wid wifi
 	status=$(mktemp) && dump=$(mktemp) || { echo '[]'; return; }
 	if tunnel_running; then
 		running=1
@@ -1949,6 +1977,7 @@ identities_json() {
 	fi
 	rt=$(runtime_file)
 	loaded=$(list_identities)
+	wid=$(wifi_identity)
 	printf '['
 	for f in "$IDENT_DIR"/*.json; do
 		[ -e "$f" ] || continue
@@ -1956,6 +1985,8 @@ identities_json() {
 		id=$(basename "$f" .json)
 		routed=false
 		echo "$loaded" | grep -qxF "$f" && routed=true
+		wifi=false
+		[ -n "$wid" ] && [ "$wid" = "$id" ] && wifi=true
 		ctrl=$(jsonfilter -i "$f" -e '@.ztAPI' 2>/dev/null)
 		name=''
 		active=''
@@ -1993,9 +2024,9 @@ identities_json() {
 		fi
 		[ "$first" = 1 ] || printf ','
 		first=0
-		printf '{"id":"%s","name":"%s","file":"%s","enabled":%s,"controller":"%s","status":"%s","router":%s}' \
+		printf '{"id":"%s","name":"%s","file":"%s","enabled":%s,"controller":"%s","status":"%s","router":%s,"wifi":%s}' \
 			"$(json_str "$id")" "$(json_str "${name:-$id}")" "$(json_str "$f")" \
-			"$([ "$active" = false ] && echo false || echo true)" "$(json_str "$ctrl")" "$st" "$routed"
+			"$([ "$active" = false ] && echo false || echo true)" "$(json_str "$ctrl")" "$st" "$routed" "$wifi"
 	done
 	printf ']\n'
 	rm -f "$status" "$dump"
@@ -2115,9 +2146,15 @@ cmd_enroll() {
 	[ "$selected" = 0 ] || echo selected
 }
 
+# The Wi-Fi package keeps its own tunneler on one identity file, and the file must never be
+# held by two processes: its tunneler stops before the router's one does, and the service
+# works out again what to run once the new choice is written. Nothing without the package.
+wifi_stop_tunnel() { [ ! -x "$WIFI_INIT" ] || "$WIFI_INIT" stop_tunnel >/dev/null 2>&1; }
+wifi_reload() { [ ! -x "$WIFI_INIT" ] || "$WIFI_INIT" reload >/dev/null 2>&1; }
+
 # Stop, forget the old identity's names, write the option, start: the tunnel is down while
 # the caches go, so no watchdog pass can merge the old names back. A tunnel the user had
-# stopped stays stopped.
+# stopped stays stopped. Exit 6: the Wi-Fi service could not follow the change.
 cmd_identity_choose() {
 	local want="$1" stopped=0
 	if [ "$want" != none ]; then
@@ -2126,19 +2163,23 @@ cmd_identity_choose() {
 	fi
 	[ "$(uci_get identity)" = "$want" ] && return 0
 	[ -e "$STOP_MARK" ] && stopped=1
+	wifi_stop_tunnel
 	"$INIT" stop >/dev/null 2>&1
 	# The file can go while the tunnel stops (a remove in another session).
 	if [ "$want" != none ] && [ ! -s "$IDENT_DIR/$want.json" ]; then
 		[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
+		wifi_reload
 		return 2
 	fi
 	cache_reset
 	if ! { uci set "ziti.main.identity=$want" && uci commit ziti; }; then
 		# The option is unchanged: the old identity comes back.
 		[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
+		wifi_reload
 		return 1
 	fi
 	[ "$stopped" = 1 ] || "$INIT" start >/dev/null 2>&1
+	wifi_reload || return 6
 	return 0
 }
 
@@ -2160,6 +2201,8 @@ cmd_identity_remove() {
 	[ -e "$f" ] || return 2
 	c=$(router_choice)
 	[ "$c" = "$1" ] && return 4
+	# The one place where the guard knows the Wi-Fi package.
+	[ "$(wifi_identity)" = "$1" ] && return 5
 	# The tunneler knows no other file than the chosen one, and answers 'ziti context not
 	# found' for it; only the unset choice loads the whole directory.
 	if [ "$c" = unset ]; then
@@ -2248,12 +2291,12 @@ cmd_uninstall() {
 	/etc/init.d/ziti-edge-tunnel stop >/dev/null 2>&1
 	while [ "$i" -lt 15 ]; do
 		pids=$(pgrep -f 'ziti-boot-guard watchdog'; pgrep -f 'ziti-boot-guard fabric-scan')
-		[ -z "$pids" ] && ! pidof ziti-edge-tunnel >/dev/null && break
+		[ -z "$pids" ] && [ -z "$(main_zet_pids)" ] && break
 		sleep 1
 		i=$((i + 1))
 	done
 	# What did not stop in time is killed, the tunneler included.
-	pids=$(pgrep -f 'ziti-boot-guard watchdog'; pgrep -f 'ziti-boot-guard fabric-scan'; pidof ziti-edge-tunnel)
+	pids=$(pgrep -f 'ziti-boot-guard watchdog'; pgrep -f 'ziti-boot-guard fabric-scan'; main_zet_pids)
 	if [ -n "$pids" ]; then
 		# shellcheck disable=SC2086
 		kill -9 $pids 2>/dev/null

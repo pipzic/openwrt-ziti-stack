@@ -1,0 +1,23 @@
+# Copyright (C) 2026 OpenZiti contributors
+# Apache-2.0
+#
+# When the router's tunnel device ziti0 appears, give the Wi-Fi network its default route
+# in shared mode (ziti-wifi route decides whether it applies, and removes the route in any
+# other mode). The event comes before the device is up, and the kernel refuses a route on a
+# device that is down, so the route is tried once a second for 30 seconds in the background.
+# A missed event leaves the table without the route: closed, and "ziti-wifi check" says so.
+#
+# Sourced by hotplug-call with ACTION and DEVICENAME set.
+
+ZITI_WIFI=/usr/libexec/ziti-wifi/ziti-wifi
+
+if [ "$ACTION" = add ] && [ "$DEVICENAME" = ziti0 ] && [ -x "$ZITI_WIFI" ]; then
+	(
+		i=0
+		while [ "$i" -lt 30 ]; do
+			"$ZITI_WIFI" route && exit 0
+			i=$((i + 1))
+			sleep 1
+		done
+	) </dev/null >/dev/null 2>&1 &
+fi

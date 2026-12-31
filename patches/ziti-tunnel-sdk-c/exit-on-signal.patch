@@ -1,0 +1,27 @@
+--- a/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
++++ b/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+@@ -1174,7 +1174,16 @@
+ }
+ 
+ #if __linux__ || __APPLE__
++// The two handlers below write a log line and call exit(). Both take locks, and the code that
++// the signal interrupted may hold one of them: then the handler waits for ever, SIGTERM stays
++// blocked, and the process neither works nor ends. SIGALRM ends it whatever it waits for.
++static void end_within_3_seconds(void) {
++    signal(SIGALRM, SIG_DFL);
++    alarm(3);
++}
++
+ static void on_exit_signal(int sig, siginfo_t *info, void *ctx) {
++    end_within_3_seconds();
+     ZITI_LOG(WARN, "received signal: %s", strsignal(sig));
+ #if __linux__
+     diverter_cleanup();
+@@ -1183,6 +1192,7 @@
+ }
+ 
+ static void on_crash(int sig, siginfo_t * siginfo, void *context) {
++    end_within_3_seconds();
+     ZITI_LOG(ERROR, "received signal: %s", strsignal(sig));
+ 
+ #ifdef HAVE_EXECINFO_H

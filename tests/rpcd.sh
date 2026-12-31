@@ -1,7 +1,8 @@
 #!/bin/sh
 # shellcheck shell=dash
-# Unit tests for the rpcd backend of luci-app-ziti: the router's choice in "status", the
-# job method set_router_identity, and the mapping of the guard's exit codes to error codes.
+# Unit tests for the rpcd backend of luci-app-ziti: the router's choice in "status", which
+# process counts as running, the job method set_router_identity, the mapping of the guard's
+# exit codes to error codes, and the upgrade's restart of the Wi-Fi service.
 #
 # Run it under POSIX sh or dash:  sh tests/rpcd.sh   dash tests/rpcd.sh
 # A copy of the script is run with its paths pointed at a scratch directory; uci, the
@@ -43,6 +44,9 @@ sed -e "s#/usr/libexec/ziti-boot-guard#$T/guard#" \
 	-e "s#/usr/bin/ziti-edge-tunnel#$T/zet#" \
 	-e "s#/var/run/ziti-jwt#$T/jwt#" \
 	-e "s#/var/run/ziti-job#$T/job#" \
+	-e "s#/etc/init.d/ziti-wifi#$T/wifi-init#" \
+	-e "s#^PROC_DIR=\"/proc\"#PROC_DIR=\"$T/proc\"#" \
+	-e "s#/etc/apk/repositories.d/openwrt-ziti-stack.list#$T/feed.list#" \
 	-e 's#^emit_error() {#emit_error_jshn() {#' "$RPCD_SRC" > "$T/rpcd"
 # Put the plain emit_error before the dispatch, where the original was.
 awk '/^emit_error_jshn\(\) \{/ && !done { print "emit_error() { printf \x27{\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}\\n\x27 \"$1\" \"$2\"; }"; done = 1 } { print }' "$T/rpcd" > "$T/rpcd.2"
@@ -54,9 +58,10 @@ cat > "$T/bin/uci" <<EOS
 [ -s "$OPT" ] || exit 1
 cat "$OPT"
 EOS
-cat > "$T/bin/pidof" <<'EOS'
+cat > "$T/bin/pidof" <<EOS
 #!/bin/sh
-exit 1
+[ -s "$T/pids" ] || exit 1
+cat "$T/pids"
 EOS
 cat > "$T/guard" <<EOS
 #!/bin/sh
@@ -67,9 +72,23 @@ case "\$1" in
 esac
 exit "\$(cat "$RC_FILE")"
 EOS
-printf '#!/bin/sh\nexit 0\n' > "$T/init"
+# The init scripts log their calls; apk answers what do_upgrade asks.
+printf '#!/bin/sh\necho "main $1" >> "%s"\n' "$T/init.calls" > "$T/init"
+printf '#!/bin/sh\necho "wifi $1" >> "%s"\n' "$T/init.calls" > "$T/wifi-init"
+cat > "$T/bin/apk" <<'EOS'
+#!/bin/sh
+case "$1" in
+	update) echo "OK" ;;
+	list) echo "ziti-edge-tunnel-1.0-r1 aarch64 {x} (y) [installed]" ;;
+	policy) printf 'ziti-edge-tunnel policy:\n  1.0-r1:\n    lib/apk/db/installed\n  1.1-r2:\n    https://example.org/feed\n' ;;
+	version) if [ "$3" = "$4" ]; then echo "="; elif [ "$3" = 1.1-r2 ]; then echo ">"; else echo "<"; fi ;;
+	add) ;;
+esac
+exit 0
+EOS
+echo "https://example.org/feed" > "$T/feed.list"
 printf '#!/bin/sh\necho v1.2.3\n' > "$T/zet"
-chmod +x "$T/bin/uci" "$T/bin/pidof" "$T/guard" "$T/init" "$T/zet"
+chmod +x "$T/bin/uci" "$T/bin/pidof" "$T/bin/apk" "$T/guard" "$T/init" "$T/wifi-init" "$T/zet"
 PATH="$T/bin:$PATH"
 
 call() { printf '%s' "$2" | sh "$T/rpcd" call "$1"; }
@@ -87,6 +106,25 @@ job_result() {
 set_option() { printf '%s' "$1" > "$OPT"; }
 set_rc() { echo "$1" > "$RC_FILE"; }
 identity_of() { call status "" | jsonfilter -e '@.identity.mode' -e '@.identity.id' -e '@.identity.missing' | tr '\n' ' '; }
+
+# status.running: the Wi-Fi package's tunneler is the same binary and must not count.
+echo "rpcd: status.running"
+mkdir -p "$T/proc/101" "$T/proc/102"
+printf '/usr/bin/ziti-edge-tunnel\0run\0' > "$T/proc/101/cmdline"
+printf '/usr/libexec/ziti-wifi/ziti-wifi-tunnel\0run\0' > "$T/proc/102/cmdline"
+running_of() { call status "" | jsonfilter -e '@.running'; }
+: > "$T/pids"
+expect_equal "status, no process" "$(running_of)" false
+echo 101 > "$T/pids"
+expect_equal "status, the main tunneler" "$(running_of)" true
+echo 102 > "$T/pids"
+expect_equal "status, only the Wi-Fi's tunneler" "$(running_of)" false
+echo "102 101" > "$T/pids"
+expect_equal "status, both" "$(running_of)" true
+echo 999 > "$T/pids"
+expect_equal "status, a pid that is gone" "$(running_of)" false
+: > "$T/pids"
+expect_equal "the rpcd file calls pidof only in main_zet_pids" "$(grep -v '^[[:space:]]*#' "$RPCD_SRC" | grep -c 'pidof')" 1
 
 # status.identity
 echo "rpcd: status.identity"
@@ -150,10 +188,16 @@ set_rc 1
 call set_router_identity '{"id":"alpha"}' >/dev/null
 expect_contains "set_router_identity, guard 1: choose_failed" "$(job_result)" '"code":"choose_failed"'
 rm -rf "$T/job"
+set_rc 6
+call set_router_identity '{"id":"alpha"}' >/dev/null
+out=$(job_result)
+expect_contains "set_router_identity, guard 6: choose_partial, the Wi-Fi did not follow" "$out" '"code":"choose_partial","message":"the router identity changed, but the Wi-Fi service did not follow"'
+rm -rf "$T/job"
+set_rc 0
 
 # exit codes of remove and set
 echo "rpcd: guard exit codes"
-for pair in "0|" "2|not_found" "4|in_use_router" "1|remove_failed" "9|remove_failed"; do
+for pair in "0|" "2|not_found" "4|in_use_router" "5|in_use_wifi" "1|remove_failed" "9|remove_failed"; do
 	set_rc "${pair%|*}"
 	out=$(call remove_identity '{"id":"alpha"}')
 	if [ "${pair%|*}" = 0 ]; then expect_contains "remove, guard 0: ok" "$out" '"ok":true'
@@ -193,6 +237,23 @@ set_rc 1
 printf 'token-used\n' > "$T/enroll.out"
 call enroll '{"jwt":"abc"}' >/dev/null
 expect_contains "enroll, failure word" "$(job_result)" '"code":"token-used"'
+rm -rf "$T/job"
+
+# upgrade_zet: the Wi-Fi network's tunneler is the same binary, so its service restarts too
+echo "rpcd: upgrade_zet"
+rm -rf "$T/job"
+: > "$T/init.calls"
+call upgrade_zet "" >/dev/null
+out=$(job_result)
+expect_contains "upgrade: ok with the new version" "$out" '"ok":true,"version":"1.0-r1"'
+expect_equal "upgrade: the main service restarts, then the Wi-Fi one" "$(tr '\n' ';' < "$T/init.calls")" "main restart;wifi restart;"
+rm -rf "$T/job"
+rm -f "$T/wifi-init"
+: > "$T/init.calls"
+call upgrade_zet "" >/dev/null
+out=$(job_result)
+expect_contains "upgrade, no Wi-Fi package: ok" "$out" '"ok":true'
+expect_equal "upgrade, no Wi-Fi package: only the main service" "$(tr '\n' ';' < "$T/init.calls")" "main restart;"
 rm -rf "$T/job"
 
 # the method list and the ACL

@@ -17,6 +17,12 @@
 #   exclude-route-main-table the command that finds the route to the controller and the edge
 #                            routers (tun_exclude_rt) reads "table main", and the one with
 #                            "table all" is not in the binary.
+#   exit-on-signal           the binary imports alarm.
+#   instance-env             the names of the four environment variables of a second
+#                            tunneler (ZITI_TUN_NAME, ZITI_TUN_TABLE, ZITI_IPC_DIR,
+#                            ZITI_SYSLOG_IDENT) are in the binary, so are the two route command
+#                            formats that take a table, and the old formats without one are
+#                            gone (they were replaced, not copied).
 #   libuv-before-1.50        no uv_thread_setname in the binary (libuv 1.48 in OpenWrt
 #                            25.12 lacks it).
 #!NOTE: libuv is linked statically into this binary (no libuv in its NEEDED list), so
@@ -35,6 +41,11 @@
 #                            line's syslog priority matches its level word.
 #   log demotions            at -v 3 `ziti-edge-tunnel dump` does not log "ziti dump
 #                            started/finished"; at -v 4 it logs each once, at DEBUG.
+#   instance-env             with ZITI_IPC_DIR and ZITI_SYSLOG_IDENT set, the control socket
+#                            is in that directory and not in /tmp/.ziti, a client with the
+#                            same variable reaches it, the log lines carry the new name, and
+#                            a relative directory stops the tunneler. (The tun name and the
+#                            table need a tun device and are checked in the netns test.)
 #   controller-keepalive-idle  the tunneler connects to a controller that never answers (a
 #                            ucode socket listens on 127.0.0.1 and never accepts: the kernel
 #                            completes the connection and acknowledges the TLS hello, nothing
@@ -214,6 +225,24 @@ if grep -qF 'ip -o route show match %s table all' "$WORK/strings"; then
 fi
 echo "ok: exclude-route-main-table (route lookup in table main only)"
 
+# One whole string per variable and per command format. The unset case needs no check of its
+# own: the formats print the old text when no table is set (the Makefile guards the lines).
+for var in ZITI_TUN_NAME ZITI_TUN_TABLE ZITI_IPC_DIR ZITI_SYSLOG_IDENT; do
+	grep -qx "$var" "$WORK/strings" || fail "instance-env: the binary does not read $var"
+done
+for fmt in 'route %s %s dev %s%s' 'ip route add %s dev %s%s'; do
+	grep -qxF "$fmt" "$WORK/strings" || fail "instance-env: the format '$fmt' is missing"
+done
+for fmt in 'route %s %s dev %s' 'ip route add %s dev %s'; do
+	if grep -qxF "$fmt" "$WORK/strings"; then
+		fail "instance-env: the old format '$fmt' is still in the binary"
+	fi
+done
+echo "ok: instance-env (ZITI_TUN_NAME, ZITI_TUN_TABLE, ZITI_IPC_DIR, ZITI_SYSLOG_IDENT)"
+
+grep -qx alarm "$WORK/strings" || fail "exit-on-signal: the binary does not import alarm"
+echo "ok: exit-on-signal (imports alarm)"
+
 # A whole string only; a longer name that contains it does not match.
 if grep -qx 'uv_thread_setname' "$WORK/strings"; then
 	fail "libuv-before-1.50: the binary refers to uv_thread_setname, which libuv 1.48 does not have"
@@ -335,6 +364,78 @@ for msg in 'ziti dump started' 'ziti dump finished'; do
 	[ "$n" = 1 ] || fail "log demotions: expected '$msg' once at DEBUG at -v 4, found $n"
 done
 echo "ok: -v 4: 'ziti dump started/finished' logged once each, at DEBUG"
+
+# A second tunneler's variables: the sockets go to ZITI_IPC_DIR, the log name is
+# ZITI_SYSLOG_IDENT, and a directory that is not absolute stops the tunneler.
+rm -rf /tmp/.ziti "$WORK/identities" "$WORK/ipc"
+mkdir -p "$WORK/identities"
+cp "$WORK/fake.json" "$WORK/identities/fake.json"
+[ -z "$LOGD_PID" ] || { kill "$LOGD_PID" 2>/dev/null || true; wait "$LOGD_PID" 2>/dev/null || true; }
+logd -S 256 >/dev/null 2>&1 &
+LOGD_PID=$!
+sleep 1
+ZITI_IPC_DIR="$WORK/ipc" ZITI_SYSLOG_IDENT=ziti-test-instance \
+	"$BIN" run-host --identity-dir "$WORK/identities" --verbose 3 >"$WORK/zet-env.out" 2>&1 &
+i=0
+until ZITI_IPC_DIR="$WORK/ipc" "$BIN" dump >"$WORK/dump.out" 2>&1; do
+	i=$((i + 1))
+	[ "$i" -lt 90 ] || fail "instance-env: the tunneler did not answer 'dump' through ZITI_IPC_DIR: $(cat "$WORK/zet-env.out" "$WORK/dump.out")"
+	sleep 1
+done
+sleep 1
+logread > "$WORK/log-env"
+# The socket goes away with the process: look before stopping it.
+[ -S "$WORK/ipc/ziti-edge-tunnel.sock" ] || fail "instance-env: no control socket in ZITI_IPC_DIR ($(ls "$WORK/ipc" 2>&1))"
+[ ! -e /tmp/.ziti/ziti-edge-tunnel.sock ] || fail "instance-env: a control socket was made in /tmp/.ziti"
+stop_tunneler
+grep -q 'ziti-test-instance\[[0-9]*\]:' "$WORK/log-env" || fail "instance-env: the log lines do not carry ZITI_SYSLOG_IDENT"
+if grep -q 'ziti-edge-tunnel\[[0-9]*\]:' "$WORK/log-env"; then
+	fail "instance-env: a log line still carries the default name"
+fi
+ZITI_IPC_DIR=relative "$BIN" run-host --identity-dir "$WORK/identities" --verbose 3 >"$WORK/zet-bad.out" 2>&1 &
+bad_pid=$!
+sleep 3
+# An exited child that nobody has waited for yet is a zombie: its state is Z.
+bad_state=$(sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$bad_pid/status" 2>/dev/null || true)
+case "$bad_state" in
+	''|Z) ;;
+	*) kill "$bad_pid" 2>/dev/null || true; fail "instance-env: a relative ZITI_IPC_DIR does not stop the tunneler" ;;
+esac
+grep -q 'ZITI_IPC_DIR must be an absolute path' "$WORK/zet-bad.out" || fail "instance-env: no message for a relative ZITI_IPC_DIR: $(cat "$WORK/zet-bad.out")"
+echo "ok: instance-env (sockets in ZITI_IPC_DIR, log name from ZITI_SYSLOG_IDENT, a bad directory stops it)"
+
+# A tunneler that waits for ever while it ends: the system log takes no more lines, so the
+# line that the SIGTERM handler writes blocks. It must be gone after 3 seconds all the same.
+"$BIN" run-host --identity-dir "$WORK/identities" --verbose 3 >"$WORK/zet-exit.out" 2>&1 &
+i=0
+until "$BIN" dump >"$WORK/dump.out" 2>&1; do
+	i=$((i + 1))
+	[ "$i" -lt 90 ] || fail "exit-on-signal: the tunneler did not answer 'dump': $(cat "$WORK/zet-exit.out" "$WORK/dump.out")"
+	sleep 1
+done
+kill -STOP "$LOGD_PID"
+( while :; do logger fill; done ) &
+FILL_PID=$!
+sleep 3
+# shellcheck disable=SC2046
+kill $(pidof ziti-edge-tunnel) 2>/dev/null || true
+sleep 1
+stuck=$(pidof ziti-edge-tunnel || true)
+i=0
+while [ -n "$(pidof ziti-edge-tunnel)" ] && [ "$i" -lt 8 ]; do sleep 1; i=$((i + 1)); done
+left=$(pidof ziti-edge-tunnel || true)
+kill "$FILL_PID" 2>/dev/null || true
+kill -CONT "$LOGD_PID"
+if [ -n "$left" ]; then
+	# shellcheck disable=SC2086
+	kill -9 $left
+	fail "exit-on-signal: the tunneler hangs in its SIGTERM handler"
+fi
+if [ -n "$stuck" ]; then
+	echo "ok: exit-on-signal (a tunneler that hangs while it ends is gone after 3 seconds)"
+else
+	echo "note: exit-on-signal: the system log did not block here, so the hang was not provoked"
+fi
 
 # A controller that accepts the connection and never answers. /proc/net/tcp shows the
 # client side by its remote address (127.0.0.1 is 0100007F there, the port in hex);

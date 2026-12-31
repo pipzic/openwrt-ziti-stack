@@ -10,6 +10,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 OUT_DIR="${OUT_DIR:-/out}"
 CACHE_DIR="${CACHE_DIR:-/tmp/openwrt-ziti-cache}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
+# Another target than the shipped one, for tests in a virtual machine only.
+TARGET="${BUILD_TARGET:-$TARGET}"
+ARCH="${BUILD_ARCH:-$ARCH}"
 # The SDK's prerequisite check refuses restrictive umasks.
 umask 022
 
@@ -124,6 +127,7 @@ for pin in ZET_PIN_SUBCOMMAND ZET_PIN_TLSUV ZET_PIN_ZITI_SDK ZET_PIN_LWIP ZET_PI
   set_makefile_value "$FEED_DIR/ziti-edge-tunnel/Makefile" "$pin" "${!pin}"
 done
 set_makefile_value "$FEED_DIR/luci-app-ziti/Makefile" PKG_RELEASE "$PACKAGE_RELEASE"
+set_makefile_value "$FEED_DIR/luci-app-ziti-wifi/Makefile" PKG_RELEASE "$PACKAGE_RELEASE"
 
 # Feed names accept only [A-Za-z0-9_].
 printf '\nsrc-link ziti_stack %s\n' "$FEED_DIR" >> "$SDK_DIR/feeds.conf.default"
@@ -134,7 +138,7 @@ printf '\nsrc-link ziti_stack %s\n' "$FEED_DIR" >> "$SDK_DIR/feeds.conf.default"
   ./scripts/feeds update base packages luci ziti_stack
   # Only the translation compiler is needed from LuCI, not its packages.
   make -C feeds/luci/modules/luci-base/src po2lmo
-  ./scripts/feeds install ziti-edge-tunnel llhttp stc luci-app-ziti
+  ./scripts/feeds install ziti-edge-tunnel llhttp stc luci-app-ziti luci-app-ziti-wifi
 
   strip_sdk_release_package_snapshot
 
@@ -148,18 +152,20 @@ printf '\nsrc-link ziti_stack %s\n' "$FEED_DIR" >> "$SDK_DIR/feeds.conf.default"
     '# CONFIG_ALL_NONSHARED is not set' \
     'CONFIG_PACKAGE_ziti-edge-tunnel=m' \
     'CONFIG_PACKAGE_luci-app-ziti=m' \
+    'CONFIG_PACKAGE_luci-app-ziti-wifi=m' \
     > .config
   make defconfig
 
   grep -qx "CONFIG_TARGET_ARCH_PACKAGES=\"$ARCH\"" .config \
     || die "SDK architecture does not match $ARCH"
-  for package in llhttp ziti-edge-tunnel luci-app-ziti; do
+  for package in llhttp ziti-edge-tunnel luci-app-ziti luci-app-ziti-wifi; do
     grep -Eq "^CONFIG_PACKAGE_${package}=[my]$" .config || die "$package is not selected"
   done
 
   make -j"$BUILD_JOBS" \
     package/feeds/ziti_stack/ziti-edge-tunnel/compile \
     package/feeds/ziti_stack/luci-app-ziti/compile \
+    package/feeds/ziti_stack/luci-app-ziti-wifi/compile \
     PO2LMO="$PWD/feeds/luci/modules/luci-base/src/po2lmo" \
     V=s
 )
@@ -170,7 +176,8 @@ mkdir -p "$RELEASE_DIR"
 for pattern in \
   "ziti-edge-tunnel-${ZET_VERSION}-r${PACKAGE_RELEASE}.apk" \
   'llhttp9-*.apk' \
-  "luci-app-ziti-*-r${PACKAGE_RELEASE}.apk"; do
+  "luci-app-ziti-[0-9]*-r${PACKAGE_RELEASE}.apk" \
+  "luci-app-ziti-wifi-[0-9]*-r${PACKAGE_RELEASE}.apk"; do
   cp "$(find_package "$pattern")" "$RELEASE_DIR/"
 done
 chmod 0644 "$RELEASE_DIR"/*.apk

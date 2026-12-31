@@ -19,6 +19,9 @@ ZET_BIN="/usr/bin/ziti-edge-tunnel"
 GUARD="/usr/libexec/ziti-boot-guard"
 INIT="/etc/init.d/ziti-edge-tunnel"
 IDENT_DIR="/etc/ziti/identities"
+# The Wi-Fi package (luci-app-ziti-wifi), when installed, has a service of its own.
+WIFI_INIT="/etc/init.d/ziti-wifi"
+PROC_DIR="/proc"
 JWT_STAGE_DIR="/var/run/ziti-jwt"
 JOB_DIR="/var/run/ziti-job"
 
@@ -38,6 +41,16 @@ emit_error() {
 		json_close_object
 		json_dump
 	)
+}
+
+# The pids of the main tunneler. The Wi-Fi package runs the same binary under another name
+# (/usr/libexec/ziti-wifi/ziti-wifi-tunnel), and BusyBox pidof lists that process too.
+main_zet_pids() {
+	local p
+	for p in $(pidof ziti-edge-tunnel 2>/dev/null); do
+		[ -e "$PROC_DIR/$p/cmdline" ] || continue
+		grep -q 'ziti-wifi/ziti-wifi-tunnel' "$PROC_DIR/$p/cmdline" 2>/dev/null || echo "$p"
+	done
 }
 
 # An identity id is a file name in the common list: no path, and not a reserved word.
@@ -132,7 +145,7 @@ router_identity_json() {
 
 method_status() {
 	local running=false autostart=false version="" state guard
-	pidof ziti-edge-tunnel >/dev/null 2>&1 && running=true
+	[ -n "$(main_zet_pids)" ] && running=true
 	"$INIT" enabled 2>/dev/null && autostart=true
 	version="$("$ZET_BIN" version 2>/dev/null | head -n1 | tr -d '\r\n')"
 	# The binary prints the build's git version twice: v1.2.3.v1.2.3.
@@ -239,6 +252,7 @@ do_set_router_identity() {
 	case $? in
 		0) printf '{"ok":true,"id":"%s"}\n' "$1" ;;
 		2) emit_error "not_found" "no such identity" ;;
+		6) emit_error "choose_partial" "the router identity changed, but the Wi-Fi service did not follow" ;;
 		*) emit_error "choose_failed" "cannot change the router identity" ;;
 	esac
 }
@@ -253,6 +267,7 @@ method_remove_identity() {
 		0) printf '{"ok":true}\n' ;;
 		2) emit_error "not_found" "no such identity" ;;
 		4) emit_error "in_use_router" "the router uses this identity" ;;
+		5) emit_error "in_use_wifi" "the Wi-Fi network uses this identity" ;;
 		*) emit_error "remove_failed" "cannot remove identity" ;;
 	esac
 	rm -rf "$JOB_DIR/lock"
@@ -367,6 +382,8 @@ do_upgrade() {
 		return
 	fi
 	/etc/init.d/ziti-edge-tunnel restart >/dev/null 2>&1
+	# The Wi-Fi network's own tunneler runs the same binary: it needs the new one too.
+	[ ! -x "$WIFI_INIT" ] || "$WIFI_INIT" restart >/dev/null 2>&1
 	v=$(apk list -I ziti-edge-tunnel 2>/dev/null | _oz_version)
 	printf '{"ok":true,"version":"%s"}\n' "$v"
 }

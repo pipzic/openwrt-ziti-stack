@@ -14,7 +14,7 @@
 # rootfs); otherwise tests/bin/jsonfilter, a small stand-in, is put first in PATH.
 #
 #!NOTE: a function that loses its change must make a test here fail; the mapping is in
-# README.md, section Tests.
+# docs/development.md, section Tests.
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -1131,6 +1131,230 @@ expect_no_file "remove, legacy: file" "$IDENT_DIR/beta.json"
 expect_equal "remove, legacy: the tunneler deletes it" "$(cat "$T/r36-zet.calls")" "delete -i $IDENT_DIR/beta.json"
 rc=0; cmd_identity_remove beta || rc=$?
 expect_equal "remove, no such file: 2" "$rc" 2
+
+# ---- r37: the Wi-Fi package beside the router ----
+# The real guard functions again (the blocks above replaced some of them).
+# shellcheck disable=SC1090
+. "$GUARD" || { echo "cannot source the guard" >&2; exit 2; }
+IDENT_DIR="$T/r37-identities"
+STATE_ROOT="$T/r37-state"
+STOP_MARK="$T/r37.stop"
+START_MARK="$T/r37.start"
+STATE_FILE="$T/r37.state"
+SERVICE_NAMES="$T/r37.names"
+SERVICE_PREFIXES="$T/r37.prefixes"
+PROBE_POOL="$T/r37.pool"
+FABRIC_NAMES="$T/r37.fabric-names"
+FABRIC_HOSTS="$T/r37.fabric-hosts"
+FABRIC_RESULT="$T/r37.fabric-result"
+AUTH_ALL="$T/r37.auth-all"
+INIT="$T/r37-init"
+WIFI_INIT="$T/r37-wifi-init"
+WIFI_SCRIPT="$T/r37-wifi-script"
+PROC_DIR="$T/r37-proc"
+CALLS="$T/r37.calls"
+WIFI_OPT="$T/r37.wifi-opt"
+logger() { :; }
+log() { :; }
+cfg_status_timeout() { echo 1; }
+# The router's option as before, and the Wi-Fi package's option from its own file.
+uci() {
+	echo "$*" >> "$UCI_CALLS"
+	case "$*" in
+		"-q get ziti.main.identity") [ -s "$OPT" ] && cat "$OPT"; return ;;
+		"-q get network.ziti_wifi") [ -e "$T/r37.no-network" ] || echo interface; return ;;
+		"-q get ziti_wifi.ziti_wifi.identity") [ -s "$WIFI_OPT" ] && cat "$WIFI_OPT"; return ;;
+		"set ziti.main.identity="*) [ -z "${UCI_FAIL:-}" ] || return 1; echo "${2#ziti.main.identity=}" > "$OPT" ;;
+	esac
+	return 0
+}
+wifi_installed() { printf '#!/bin/sh\nexit 0\n' > "$WIFI_SCRIPT"; chmod +x "$WIFI_SCRIPT"; }
+wifi_removed() { rm -f "$WIFI_SCRIPT"; }
+set_wifi() { printf '%s' "$1" > "$WIFI_OPT"; }
+
+# A leftover option without the network (a creation that was cut short) blocks nothing.
+set_wifi leftover
+wifi_installed
+: > "$T/r37.no-network"
+expect_equal "wifi_identity: no network, no identity" "$(wifi_identity)" ""
+rm -f "$T/r37.no-network"
+expect_equal "wifi_identity: with the network" "$(wifi_identity)" "leftover"
+set_wifi ''
+wifi_removed
+
+# main_zet_pids: the second tunneler is the same binary under another name.
+echo "r37: main_zet_pids, tunnel_running"
+mkdir -p "$PROC_DIR/101" "$PROC_DIR/102" "$PROC_DIR/103"
+printf '/usr/bin/ziti-edge-tunnel\0run\0--identity-dir\0/etc/ziti/identities\0' > "$PROC_DIR/101/cmdline"
+printf '/usr/libexec/ziti-wifi/ziti-wifi-tunnel\0run\0--identity-dir\0/var/run/ziti-wifi/state\0' > "$PROC_DIR/102/cmdline"
+printf '/usr/bin/ziti-edge-tunnel\0run\0' > "$PROC_DIR/103/cmdline"
+PIDS=""
+pidof() { echo "$PIDS"; [ -n "$PIDS" ]; }
+PIDS="101"
+expect_equal "main_zet_pids, the main one" "$(main_zet_pids)" 101
+rc=0; tunnel_running || rc=$?
+expect_equal "tunnel_running, the main one" "$rc" 0
+PIDS="102"
+expect_equal "main_zet_pids, only the Wi-Fi one" "$(main_zet_pids)" ""
+rc=0; tunnel_running || rc=$?
+expect_equal "tunnel_running, only the Wi-Fi one is not the main tunneler" "$rc" 1
+PIDS="102 101"
+expect_equal "main_zet_pids, both, in either order" "$(main_zet_pids)" 101
+PIDS="101 103 102"
+expect_equal "main_zet_pids, two main pids" "$(main_zet_pids | tr '\n' ' ')" "101 103 "
+PIDS="104"
+expect_equal "main_zet_pids, a pid that is gone" "$(main_zet_pids)" ""
+PIDS=""
+rc=0; tunnel_running || rc=$?
+expect_equal "tunnel_running, no process" "$rc" 1
+# Nothing else in the guard may look a process up by name.
+expect_equal "the guard calls pidof only in main_zet_pids" "$(grep -v '^[[:space:]]*#' "$GUARD" | grep -c 'pidof')" 1
+unset -f pidof
+
+# identities_json: the wifi field
+echo "r37: identities_json, wifi"
+reset_list
+add_ctrl_identity alpha
+add_ctrl_identity beta
+set_option "alpha"
+tunnel_running() { return 1; }
+wifi_installed
+set_wifi "beta"
+out=$(identities_json)
+expect_contains "wifi: the Wi-Fi's identity" "$out" '"id":"beta","name":"beta","file":"'"$IDENT_DIR/beta.json"'","enabled":false,"controller":"https://beta.example:1280","status":"unused","router":false,"wifi":true}'
+expect_contains "wifi: the router's identity is not the Wi-Fi's" "$out" '"id":"alpha","name":"alpha","file":"'"$IDENT_DIR/alpha.json"'","enabled":true,"controller":"https://alpha.example:1280","status":"stopped","router":true,"wifi":false}'
+set_wifi "alpha"
+out=$(identities_json)
+expect_equal "wifi: both choices on one identity" "$(echo "$out" | grep -o '"wifi":true' | wc -l | tr -d ' ')" 1
+expect_contains "wifi: the shared identity" "$out" '"router":true,"wifi":true}'
+set_wifi ""
+expect_equal "wifi: empty option, no identity" "$(identities_json | grep -c '"wifi":true')" 0
+wifi_removed
+set_wifi "beta"
+expect_equal "wifi: package removed, the left-over config does not count" "$(identities_json | grep -c '"wifi":true')" 0
+expect_equal "wifi: every entry has the field" "$(identities_json | grep -o '"wifi":false' | wc -l | tr -d ' ')" 2
+
+# identity-remove and the Wi-Fi
+echo "r37: cmd_identity_remove, the Wi-Fi network's identity"
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$CALLS" > "$INIT"
+chmod +x "$INIT"
+ZET="$T/r37-zet"
+printf '#!/bin/sh\necho "zet $*" >> "%s"\nexit 0\n' "$CALLS" > "$ZET"
+chmod +x "$ZET"
+prepare_r37() {
+	reset_list
+	add_ctrl_identity alpha
+	add_ctrl_identity beta
+	mkdir -p "$STATE_ROOT/beta"
+	echo '{}' > "$STATE_ROOT/beta/config.json"
+	: > "$CALLS"
+}
+for choice in alpha none ""; do
+	prepare_r37
+	set_option "$choice"
+	wifi_installed
+	set_wifi beta
+	rc=0; cmd_identity_remove beta || rc=$?
+	expect_equal "remove the Wi-Fi's identity (router choice '$choice'): 5" "$rc" 5
+	expect_file "remove the Wi-Fi's identity (router choice '$choice'): the file stays" "$IDENT_DIR/beta.json"
+	expect_file "remove the Wi-Fi's identity (router choice '$choice'): its state stays" "$STATE_ROOT/beta/config.json"
+	expect_equal "remove the Wi-Fi's identity (router choice '$choice'): nothing is called" "$(cat "$CALLS")" ""
+done
+prepare_r37
+set_option "beta"
+set_wifi beta
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove an identity used by the router and the Wi-Fi: the router's refusal, 4" "$rc" 4
+prepare_r37
+set_option "alpha"
+set_wifi alpha
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove another identity while the Wi-Fi uses a different one: ok" "$rc" 0
+expect_no_file "remove another identity: the file is gone" "$IDENT_DIR/beta.json"
+prepare_r37
+set_option "alpha"
+wifi_removed
+set_wifi beta
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove with the Wi-Fi package gone and its config left: ok" "$rc" 0
+prepare_r37
+set_option "alpha"
+wifi_installed
+set_wifi ""
+rc=0; cmd_identity_remove beta || rc=$?
+expect_equal "remove, the Wi-Fi has no identity: ok" "$rc" 0
+
+# identity-choose and the Wi-Fi service
+echo "r37: cmd_identity_choose, the hook"
+# Every call is logged with the router's option as it is at that moment.
+printf '#!/bin/sh\necho "router $1 option=$(cat "%s")" >> "%s"\n' "$OPT" "$CALLS" > "$INIT"
+cat > "$WIFI_INIT" <<WEND
+#!/bin/sh
+echo "wifi \$1 option=\$(cat "$OPT")" >> "$CALLS"
+[ "\$1" != reload ] || exit "\$(cat "$T/r37.reload-rc" 2>/dev/null || echo 0)"
+exit 0
+WEND
+chmod +x "$INIT" "$WIFI_INIT"
+wifi_installed
+choose_case() {
+	: > "$CALLS"
+	rc=0; cmd_identity_choose "$1" || rc=$?
+	calls=$(tr '\n' ';' < "$CALLS")
+}
+prepare_r37
+set_option "alpha"
+choose_case beta
+expect_equal "choose: status" "$rc" 0
+expect_equal "choose: stop_tunnel first, the commit between the stop and the start, reload last" "$calls" \
+	"wifi stop_tunnel option=alpha;router stop option=alpha;router start option=beta;wifi reload option=beta;"
+choose_case beta
+expect_equal "choose the same id: the Wi-Fi is not touched" "$rc$calls" "0"
+choose_case none
+expect_equal "choose none: the hook runs" "$rc$calls" "0wifi stop_tunnel option=beta;router stop option=beta;router start option=none;wifi reload option=none;"
+for bad in gone ../x config; do
+	choose_case "$bad"
+	expect_equal "choose '$bad': refused before anything is stopped" "$rc$calls" "2"
+done
+# a tunnel the user stopped stays stopped; the Wi-Fi still follows
+set_option "alpha"
+touch "$STOP_MARK"
+choose_case beta
+rm -f "$STOP_MARK"
+expect_equal "choose, stopped by the user: no router start, the Wi-Fi follows" "$rc$calls" \
+	"0wifi stop_tunnel option=alpha;router stop option=alpha;wifi reload option=beta;"
+# uci fails: the old identity comes back, and so does the Wi-Fi
+set_option "alpha"
+UCI_FAIL=1
+choose_case beta
+unset UCI_FAIL
+expect_equal "choose, uci fails: 1, router and Wi-Fi started again, option kept" "$rc$calls" \
+	"1wifi stop_tunnel option=alpha;router stop option=alpha;router start option=alpha;wifi reload option=alpha;"
+# the file goes while the tunnel stops
+set_option "alpha"
+printf '#!/bin/sh\necho "router $1 option=$(cat "%s")" >> "%s"\n[ "$1" != stop ] || rm -f "%s/beta.json"\n' "$OPT" "$CALLS" "$IDENT_DIR" > "$INIT"
+choose_case beta
+add_ctrl_identity beta
+expect_equal "choose, file removed meanwhile: 2, the Wi-Fi follows" "$rc$calls" \
+	"2wifi stop_tunnel option=alpha;router stop option=alpha;router start option=alpha;wifi reload option=alpha;"
+printf '#!/bin/sh\necho "router $1 option=$(cat "%s")" >> "%s"\n' "$OPT" "$CALLS" > "$INIT"
+# the Wi-Fi service fails to follow: exit 6, the choice is written
+set_option "alpha"
+echo 1 > "$T/r37.reload-rc"
+choose_case beta
+expect_equal "choose, the Wi-Fi reload fails: 6" "$rc" 6
+expect_equal "choose, the Wi-Fi reload fails: the option is written" "$(cat "$OPT")" beta
+rm -f "$T/r37.reload-rc"
+# without the package nothing of it is called
+wifi_removed
+chmod -x "$WIFI_INIT"
+set_option "alpha"
+choose_case beta
+expect_equal "choose, no Wi-Fi service: only the router's calls" "$rc$calls" "0router stop option=alpha;router start option=beta;"
+rm -f "$WIFI_INIT"
+choose_case alpha
+expect_equal "choose, no Wi-Fi service file at all" "$rc$calls" "0router stop option=beta;router start option=alpha;"
+# a hand-written identity option and the file list stay untouched by the hook: no write to ziti_wifi
+expect_equal "no code path of the guard writes the Wi-Fi's config" "$(grep -c 'uci .*\(set\|delete\|commit\|add\) ziti_wifi' "$GUARD")" 0
 
 # Names of the routing tables, comments on the nft chains.
 echo "routing table names, nft chain comments"

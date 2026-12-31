@@ -122,6 +122,13 @@ TARGET_CFLAGS += \
 # in the main routing table only. With "table all" the first line can come from another
 # table (reproduced: a route into another tunnel device), and the exclusion route then
 # pointed there.
+# The instance patch lets a second tunneler run beside the main one (the Wi-Fi package): a
+# tunnel name, a routing table for its routes, a socket directory and a syslog name, each
+# from an environment variable. With none set the commands and paths are the ones above.
+# It comes after the two patches above and changes none of the lines they assert.
+# The exit patch ends a tunneler that hangs while it ends. The handlers of SIGTERM and of a
+# crash write a log line and call exit(), which take locks that the interrupted code may
+# hold; about one stop in 25 left a process that neither worked nor ended.
 # A configure run that failed leaves its patches applied; a retry accepts a patch
 # only if all of it is already there, and otherwise applies it. The check uses
 # --force: --batch would take an unapplied patch for a reversed one and pass.
@@ -145,7 +152,11 @@ define Build/Configure
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
 	grep -Fqx '    syslog(priorities[i], "%7s %s %.*s", labels[i], loc, (int) msglen, msg);' \
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
-	grep -Fqx '    openlog("ziti-edge-tunnel", LOG_PID, LOG_DAEMON);' \
+	grep -Fqx '    const char *syslog_ident = getenv("ZITI_SYSLOG_IDENT");' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    openlog((syslog_ident != NULL && syslog_ident[0] != 0) ? syslog_ident : "ziti-edge-tunnel", LOG_PID, LOG_DAEMON);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	! grep -Fqx '    openlog("ziti-edge-tunnel", LOG_PID, LOG_DAEMON);' \
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
 	grep -Fqx '    log_fn = syslog_log_writer;' \
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
@@ -160,6 +171,46 @@ define Build/Configure
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
 	! grep -Fq 'show match %s table all' \
 		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	$(call ziti_apply_patch,$(PKG_BUILD_DIR),/opt/openwrt-ziti-stack/patches/ziti-tunnel-sdk-c/instance-env.patch)
+	grep -Fqx 'static const char *zet_socket_dir(void) {' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    const char *env = getenv("ZITI_IPC_DIR");' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '#define SOCKET_PATH (zet_socket_dir())' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	! grep -Fqx '#define SOCKET_PATH "/tmp/.ziti/"' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx 'static int tun_table_env(const char **table) {' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '    const char *t = getenv("ZITI_TUN_TABLE");' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx 'static int tun_name_env(const char **name) {' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '    const char *n = getenv("ZITI_TUN_NAME");' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '                int len = snprintf(buf, sizeof(buf), "route %s %s dev %s%s\n", verb, prefix, cmd->tun->name, table_suffix);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	! grep -Fqx '                int len = snprintf(buf, sizeof(buf), "route %s %s dev %s\n", verb, prefix, cmd->tun->name);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '    if (tun_table_env(&table) != 0) return 0;' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '    if (tun_name_env(&env_name) < 0 || tun_table_env(&env_table) < 0) {' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '    if (env_name != NULL) snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", env_name);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '    if (dns_ip && env_table == NULL) {' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	grep -Fqx '        run_command("ip route add %s dev %s%s", dns_block, tun->name, table_suffix);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	! grep -Fqx '        run_command("ip route add %s dev %s", dns_block, tun->name);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+	$(call ziti_apply_patch,$(PKG_BUILD_DIR),/opt/openwrt-ziti-stack/patches/ziti-tunnel-sdk-c/exit-on-signal.patch)
+	grep -Fqx '    signal(SIGALRM, SIG_DFL);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fqx '    alarm(3);' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+	grep -Fcx '    end_within_3_seconds();' \
+		$(PKG_BUILD_DIR)/programs/ziti-edge-tunnel/ziti-edge-tunnel.c | grep -qx 2
 	$(call Build/Configure/Default)
 	# The upstream configure step has fetched its dependencies; before anything of them is
 	# patched or built, each must be at its pinned commit and no other may exist.

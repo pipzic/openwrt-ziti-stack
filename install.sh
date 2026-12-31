@@ -2,8 +2,9 @@
 # shellcheck shell=dash
 # Add the openwrt-ziti-stack feed and install its packages on OpenWrt.
 #   install.sh [package...]
-# Without arguments it installs ziti-edge-tunnel only. Optional package:
-# luci-app-ziti.
+# Without arguments it installs ziti-edge-tunnel only. Optional packages, by name:
+# luci-app-ziti, luci-app-ziti-wifi (the Wi-Fi network that works only through Ziti;
+# it needs luci-app-ziti and pulls it in).
 set -eu
 
 FEED=https://pipzic.github.io/openwrt-ziti-stack

@@ -1,0 +1,157 @@
+--- a/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
++++ b/programs/ziti-edge-tunnel/ziti-edge-tunnel.c
+@@ -176,7 +176,28 @@
+ #elif __unix__ || unix || ( __APPLE__ && __MACH__ )
+ #include <grp.h>
+ #include <sys/un.h>
+-#define SOCKET_PATH "/tmp/.ziti/"
++// ZITI_IPC_DIR moves the control sockets of a second tunneler away from the main one's:
++// an absolute path, a trailing "/" is added. Any other value stops the program, because
++// the default would put the second tunneler on the main one's sockets.
++static const char *zet_socket_dir(void) {
++    static char dir[256];
++    const char *env = getenv("ZITI_IPC_DIR");
++    size_t len;
++
++    if (env == NULL) return "/tmp/.ziti/";
++    len = strlen(env);
++    if (env[0] != '/' || len >= sizeof dir - 1) {
++        fprintf(stderr, "ZITI_IPC_DIR must be an absolute path of at most %zu characters\n", sizeof dir - 2);
++        exit(1);
++    }
++    memcpy(dir, env, len + 1);
++    if (dir[len - 1] != '/') {
++        dir[len] = '/';
++        dir[len + 1] = 0;
++    }
++    return dir;
++}
++#define SOCKET_PATH (zet_socket_dir())
+ #endif
+ static char sockfilebase[] = "ziti-edge-tunnel.sock";
+ static char eventsockfilebase[] = "ziti-edge-tunnel-event.sock";
+--- a/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
++++ b/programs/ziti-edge-tunnel/netif_driver/linux/tun.c
+@@ -126,6 +126,50 @@
+     free(wr);
+ }
+ 
++// A second tunneler is told what to be by the environment; with none of these set nothing
++// below changes. ZITI_TUN_NAME is the interface name, ZITI_TUN_TABLE the routing table that
++// takes the route lines instead of main. A value that is set but unusable is an error and
++// never falls back to the default: the second tunneler would take the main one's name.
++
++// ZITI_TUN_TABLE: digits only, 9 at most, not 0. Returns 1 for a usable table, 0 for none,
++// -1 for a bad one.
++static int tun_table_env(const char **table) {
++    const char *t = getenv("ZITI_TUN_TABLE");
++    size_t i;
++
++    if (t == NULL) return 0;
++    for (i = 0; t[i] != 0; i++) {
++        if (t[i] < '0' || t[i] > '9') return -1;
++    }
++    if (i == 0 || i > 9 || strtoul(t, NULL, 10) == 0) return -1;
++    *table = t;
++    return 1;
++}
++
++// Prints " table N" for the route commands into buf, nothing without a table.
++static void tun_table_suffix(char *buf, size_t len) {
++    const char *table = NULL;
++
++    buf[0] = 0;
++    if (tun_table_env(&table) > 0) snprintf(buf, len, " table %s", table);
++}
++
++// ZITI_TUN_NAME: 1 to 14 of letters, digits, "_" and "-". Returns 1 for a usable name,
++// 0 for none, -1 for a bad one.
++static int tun_name_env(const char **name) {
++    const char *n = getenv("ZITI_TUN_NAME");
++    size_t i;
++
++    if (n == NULL) return 0;
++    for (i = 0; n[i] != 0; i++) {
++        char c = n[i];
++        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return -1;
++    }
++    if (i == 0 || i > 14) return -1;
++    *name = n;
++    return 1;
++}
++
+ static void process_routes_updates(uv_work_t *wr) {
+     struct rt_process_cmd *cmd = wr->data;
+ 
+@@ -143,6 +187,8 @@
+         "add",
+     };
+     char buf[1024];
++    char table_suffix[32];
++    tun_table_suffix(table_suffix, sizeof table_suffix);
+     for (size_t i = 0; i < sizeof verbs/sizeof verbs[0]; i++) {
+         const char *const verb = verbs[i];
+         const char *prefix;
+@@ -153,7 +199,7 @@
+             // action == 1: add
+             unsigned action = (uintptr_t) value;
+             if (action == i) {
+-                int len = snprintf(buf, sizeof(buf), "route %s %s dev %s\n", verb, prefix, cmd->tun->name);
++                int len = snprintf(buf, sizeof(buf), "route %s %s dev %s%s\n", verb, prefix, cmd->tun->name, table_suffix);
+                 if (len < 0 || (size_t) len >= sizeof buf) {
+                     if (len > 0) errno = ENOMEM;
+                     ZITI_LOG(ERROR, "route updates failed %d/%s", -errno, strerror(errno));
+@@ -351,6 +397,10 @@
+ }
+ 
+ static int tun_exclude_rt(netif_handle dev, uv_loop_t *l, const char *addr) {
++    // A second tunneler (ZITI_TUN_TABLE) writes no host routes into main.
++    const char *table;
++    if (tun_table_env(&table) != 0) return 0;
++
+     char cmd[1024];
+     char route[128];
+     FILE *cmdpipe = NULL;
+@@ -415,6 +465,15 @@
+         memset(error, 0, error_len * sizeof(char));
+     }
+ 
++    const char *env_name = NULL;
++    const char *env_table = NULL;
++    if (tun_name_env(&env_name) < 0 || tun_table_env(&env_table) < 0) {
++        if (error != NULL) {
++            snprintf(error, error_len, "ZITI_TUN_NAME or ZITI_TUN_TABLE is not usable");
++        }
++        return NULL;
++    }
++
+     struct netif_handle_s *tun = calloc(1, sizeof(struct netif_handle_s));
+     if (tun == NULL) {
+         if (error != NULL) {
+@@ -432,6 +491,8 @@
+     }
+ 
+     struct ifreq ifr = { .ifr_name = "ziti%d", .ifr_flags = IFF_TUN | IFF_NO_PI };
++    // The exact name, or TUNSETIFF fails when it is taken: never another one.
++    if (env_name != NULL) snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", env_name);
+ 
+     if (ioctl(tun->fd, TUNSETIFF, &ifr) < 0) {
+         if (error != NULL) {
+@@ -495,12 +556,15 @@
+         return NULL;
+     }
+ 
+-    if (dns_ip) {
++    // The resolver file belongs to the main tunneler.
++    if (dns_ip && env_table == NULL) {
+         init_dns_maintainer(loop, tun->name, dns_ip);
+     }
+ 
+     if (dns_block) {
+-        run_command("ip route add %s dev %s", dns_block, tun->name);
++        char table_suffix[32];
++        tun_table_suffix(table_suffix, sizeof table_suffix);
++        run_command("ip route add %s dev %s%s", dns_block, tun->name, table_suffix);
+     }
+ 
+     return driver;

@@ -4,6 +4,29 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r37 - 2026-12-31
+
+A new optional package adds a Wi-Fi network that works only through Ziti.
+
+### Added
+
+- **`luci-app-ziti-wifi`.** It is not installed by default. After installation, **Services > OpenZiti > Wi-Fi** creates one Wi-Fi network (name, password, security, bands, hidden name, client isolation, number of clients, public DNS) with one button, and everything it needs: access points, bridge, address range, DHCP, firewall zones, routing rules and its own DNS. Devices on it reach only what the one identity you choose offers. If Ziti is not working, nothing opens. Deleting the network or removing the package removes every part it created, all named `ziti_wifi`, and nothing else. The settings live in `/etc/config/ziti_wifi` and survive an upgrade.
+- **An identity of its own.** The Wi-Fi uses exactly one identity that you pick; nothing is chosen for you. If it is not the router's identity, a second tunneler runs for it, so the router keeps its own identity. The package never changes, picks, moves, turns off or deletes an identity.
+- `ziti-edge-tunnel` can run a second time, with its own device name, routing table, control socket directory and log name, set by `ZITI_TUN_NAME`, `ZITI_TUN_TABLE`, `ZITI_IPC_DIR` and `ZITI_SYSLOG_IDENT` (`instance-env.patch`). Without them it behaves as before.
+- The Identities page marks an identity used by the Wi-Fi, and refuses to remove it.
+
+### Changed
+
+- The status of the router's tunnel no longer counts the Wi-Fi's tunneler.
+- Changing the router's identity stops the Wi-Fi's tunneler first and restarts it afterwards.
+- Updating `ziti-edge-tunnel` from the web interface restarts the Wi-Fi service too.
+- **Documentation.** The README is short now: what this is, how to install and connect it, what to expect, and what to do when something is wrong. The details have their own pages in `docs/`.
+- `offlap.toml` describes how to build and test on another machine.
+
+### Fixed
+
+- **The tunneler could hang for ever while it stopped.** Its handlers for SIGTERM and for crashes write to the log and run the normal exit code, which can wait for a lock that the interrupted code holds. In tests about 1 stop in 25 hung, and then the tunnel did not come back until the process was killed. The process now ends after 3 seconds at the latest (`exit-on-signal.patch`).
+
 ## 1.22.1-r36 - 2026-12-31
 
 The router now uses one identity that you choose.

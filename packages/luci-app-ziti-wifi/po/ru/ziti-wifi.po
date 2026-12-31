@@ -1,0 +1,566 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "Wi-Fi"
+msgstr "Wi-Fi"
+
+msgid "Cannot read the file"
+msgstr "Не удалось прочитать файл"
+
+msgid "2.4 GHz"
+msgstr "2,4 ГГц"
+
+msgid "5 GHz"
+msgstr "5 ГГц"
+
+msgid "Some of the settings are not valid."
+msgstr "Некоторые настройки заданы неверно."
+
+msgid "Choose an identity for this Wi-Fi."
+msgstr "Выберите identity для этого Wi-Fi."
+
+msgid "The identity no longer exists."
+msgstr "Такой identity больше нет в списке."
+
+msgid "Something on the router already uses a name this network needs: %s"
+msgstr "На роутере уже есть объект с именем, которое нужно этой сети: %s"
+
+msgid "The address range of this Wi-Fi overlaps with another network on the router."
+msgstr "Диапазон адресов этого Wi-Fi пересекается с другой сетью на роутере."
+
+msgid "Routing settings of another program are in the way of this Wi-Fi."
+msgstr "Этому Wi-Fi мешают настройки маршрутизации другой программы."
+
+msgid "The router has no radio for the chosen bands."
+msgstr "На роутере нет радиомодуля для выбранных диапазонов."
+
+msgid "A chosen radio is off. Turn it on under Network > Wireless first."
+msgstr "Выбранный радиомодуль выключен. Сначала включите его в разделе «Сеть» > «Беспроводная сеть»."
+
+msgid "The installed Wi-Fi software cannot do this kind of security."
+msgstr "Установленное Wi-Fi ПО не поддерживает такую защиту."
+
+msgid "The installed Wi-Fi software cannot do WPA3."
+msgstr "Установленное Wi-Fi ПО не поддерживает WPA3."
+
+msgid "The radio cannot carry one more Wi-Fi network."
+msgstr "Радиомодуль не может обслуживать ещё одну Wi-Fi сеть."
+
+msgid "The router is not set to one identity yet. Choose it on the Identities page."
+msgstr "Сначала выберите на странице «Identities», какую identity использует роутер."
+
+msgid "The router has too little free memory for a second Ziti connection."
+msgstr "На роутере слишком мало свободной памяти для второго соединения Ziti."
+
+msgid "Tick the box to confirm that the network is open."
+msgstr "Отметьте галочку, чтобы подтвердить, что сеть будет открытой."
+
+msgid "Another operation is still running. Try again when it finishes."
+msgstr "Другая операция ещё выполняется. Повторите, когда она завершится."
+
+msgid "There is no Wi-Fi network."
+msgstr "Wi-Fi сети нет."
+
+msgid "Cannot start the Ziti connection of this Wi-Fi."
+msgstr "Не удалось запустить соединение Ziti для этого Wi-Fi."
+
+msgid "Something on the router is in the way of this Wi-Fi."
+msgstr "На роутере что-то мешает этому Wi-Fi."
+
+msgid "The change did not work and was undone. The network is as it was before."
+msgstr "Изменение не удалось и было отменено. Сеть осталась прежней."
+
+msgid "The router did not return the result. Reload the page to see the current state."
+msgstr "Роутер не вернул результат. Перезагрузите страницу, чтобы увидеть текущее состояние."
+
+msgid "This identity is used by the Wi-Fi network."
+msgstr "Эта identity выбрана для Wi-Fi сети."
+
+msgid "The token is invalid: it has expired, was already used, or was revoked. Create a new one on the controller."
+msgstr "Токен недействителен: он истёк, уже использован или отозван. Создайте новый на контроллере."
+
+msgid "The selected file is not an OpenZiti token."
+msgstr "Выбранный файл не является токеном OpenZiti."
+
+msgid "Cannot reach the controller named in the token. Check the internet connection."
+msgstr "Не удалось связаться с контроллером, указанным в токене. Проверьте подключение к интернету."
+
+msgid "Checking the settings..."
+msgstr "Проверка настроек…"
+
+msgid "Closing every way out except Ziti..."
+msgstr "Закрываем все пути, кроме Ziti…"
+
+msgid "Creating the network..."
+msgstr "Создание сети…"
+
+msgid "Starting the name server and the Ziti connection..."
+msgstr "Запуск сервера имён и подключения Ziti…"
+
+msgid "Waiting for the Wi-Fi to start. On some 5 GHz channels this takes a minute..."
+msgstr "Ожидание запуска Wi-Fi. На некоторых каналах 5 ГГц это занимает минуту…"
+
+msgid "Something went wrong. Putting the old settings back..."
+msgstr "Что-то пошло не так. Возвращаются прежние настройки…"
+
+msgid "No radio for %s: that band was skipped."
+msgstr "Нет радиомодуля для %s: этот диапазон пропущен."
+
+msgid "The %s radio is off: that band was skipped."
+msgstr "Радиомодуль %s выключен: этот диапазон пропущен."
+
+msgid "Warning: %s"
+msgstr "Предупреждение: %s"
+
+msgid "A part of the Wi-Fi network is missing: %s."
+msgstr "Не хватает части Wi-Fi сети: %s."
+
+msgid "The Wi-Fi bridge was also put into another firewall zone: %s. Clients may reach more than they should. Take it out under Network > Firewall."
+msgstr "Мост Wi-Fi добавлен ещё и в другую зону файрвола: %s. Клиенты могут получить больше доступа, чем нужно. Уберите его оттуда в разделе «Сеть > Межсетевой экран»."
+
+msgid "Another firewall rule lets this Wi-Fi reach %s. Remove it under Network > Firewall."
+msgstr "Другое правило файрвола разрешает этому Wi-Fi доступ к %s. Удалите это правило в разделе «Сеть > Межсетевой экран»."
+
+msgid "This Wi-Fi was added to the router's tunnel zones. It must not be there."
+msgstr "Этот Wi-Fi добавлен в зоны туннеля роутера. Его там быть не должно."
+
+msgid "The router's DHCP server was told to ignore this Wi-Fi."
+msgstr "DHCP-серверу роутера запретили обслуживать этот Wi-Fi."
+
+msgid "The route into the router's Ziti connection is missing."
+msgstr "Нет маршрута в соединение Ziti роутера."
+
+msgid "The access point %s was moved to another network."
+msgstr "Точка доступа %s перенесена в другую сеть."
+
+msgid "No radio for %s."
+msgstr "Нет радиомодуля для %s."
+
+msgid "The %s radio is off. Turn it on under Network > Wireless."
+msgstr "Радиомодуль %s выключен. Включите его в разделе «Сеть» > «Беспроводная сеть»."
+
+msgid "The Ziti connection of this Wi-Fi is not running."
+msgstr "Соединение Ziti этого Wi-Fi не работает."
+
+msgid "The name server of this Wi-Fi is not running."
+msgstr "Сервер имён этого Wi-Fi не работает."
+
+msgid "Problem: %s"
+msgstr "Проблема: %s"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "There is no Ziti Wi-Fi network yet. Create one below."
+msgstr "Wi-Fi сети через Ziti пока нет. Создайте её ниже."
+
+msgid "Turned off. Nothing opens from this Wi-Fi."
+msgstr "Выключена. Через этот Wi-Fi ничего не открывается."
+
+msgid "Nothing opens: the router is not set to one identity yet."
+msgstr "Ничего не открывается: не выбрана identity роутера."
+
+msgid "Nothing opens: no identity chosen."
+msgstr "Ничего не открывается: identity не выбрана."
+
+msgid "Nothing opens: the Ziti connection of this network is not running."
+msgstr "Ничего не открывается: соединение Ziti этой сети не работает."
+
+msgid "Nothing opens: the identity is not connected."
+msgstr "Ничего не открывается: identity не подключена."
+
+msgid "Working. The whole internet goes through Ziti (exit found in %s)."
+msgstr "Работает. Весь интернет идёт через Ziti (выход найден в %s)."
+
+msgid "Working. Only your Ziti services open from this Wi-Fi (%d addresses). Everything else is blocked."
+msgstr "Работает. Из этого Wi-Fi открываются только ваши сервисы Ziti (адресов: %d). Всё остальное закрыто."
+
+msgid "Nothing opens: the identity offers no services."
+msgstr "Ничего не открывается: identity не даёт доступа ни к одному сервису."
+
+msgid "Yes"
+msgstr "Да"
+
+msgid "No"
+msgstr "Нет"
+
+msgid "Nothing to show yet."
+msgstr "Пока нечего показать."
+
+msgid "Name"
+msgstr "Имя"
+
+msgid "Bands"
+msgstr "Диапазоны"
+
+msgid "Address range"
+msgstr "Диапазон адресов"
+
+msgid "Identity"
+msgstr "Identity"
+
+msgid "Ziti connection"
+msgstr "Соединение Ziti"
+
+msgid "Running"
+msgstr "Работает"
+
+msgid "Not running"
+msgstr "Не работает"
+
+msgid "Names resolved by Ziti"
+msgstr "Имена разрешает Ziti"
+
+msgid "Addresses open"
+msgstr "Открытых адресов"
+
+msgid "Whole internet"
+msgstr "Весь интернет"
+
+msgid "The Wi-Fi uses the router's Ziti connection: only what the identity offers works. Ziti names resolve; other names get no answer because there is no exit. Public DNS is empty on purpose: a lookup would only wait."
+msgstr "Wi-Fi использует соединение Ziti роутера: работает только то, что даёт identity. Имена Ziti разрешаются; на остальные имена ответа нет, потому что нет выхода. Публичных DNS-серверов здесь нет намеренно."
+
+msgid "This Wi-Fi has its own Ziti connection and identity. Whatever the identity does not offer has no route and is refused at once."
+msgstr "У этого Wi-Fi своё соединение Ziti и своя identity. Всё, чего identity не даёт, не имеет маршрута и сразу отклоняется."
+
+msgid "All names work and go through Ziti."
+msgstr "Все имена работают и идут через Ziti."
+
+msgid "Ziti names work. Other names do not resolve, because this network has no exit."
+msgstr "Имена Ziti работают. Остальные имена не разрешаются, потому что у этой сети нет выхода."
+
+msgid "The router's guard bypass affects the LAN only; this network stays closed."
+msgstr "Аварийный обход Ziti на роутере действует только на LAN; эта сеть остаётся закрытой."
+
+msgid "This identity has an exit. The router's ordinary LAN uses it too, as it does today. Choose another identity for the Wi-Fi, or add the LAN subnet to \"Tunnel only for services\"."
+msgstr "У этой identity есть выход. Обычный LAN роутера тоже использует его, как и сейчас. Выберите для Wi-Fi другую identity или добавьте подсеть LAN в «Туннель только для сервисов»."
+
+msgid "The router uses no Ziti"
+msgstr "Роутер не использует Ziti"
+
+msgid "The router uses %s. Confirm"
+msgstr "Роутер использует %s. Подтвердить"
+
+msgid "The router is not set to one identity yet. Choose it on the Identities page first: this Wi-Fi must know which identity the router uses."
+msgstr "Сначала выберите на странице «Identities», какую identity использует роутер: этому Wi-Fi нужно её знать."
+
+msgid "Manage identities"
+msgstr "Управление identity"
+
+msgid "Unchanged"
+msgstr "Без изменений"
+
+msgid "WPA2/WPA3 (recommended)"
+msgstr "WPA2/WPA3 (рекомендуется)"
+
+msgid "WPA3"
+msgstr "WPA3"
+
+msgid "WPA2"
+msgstr "WPA2"
+
+msgid "Encrypted, no password"
+msgstr "С шифрованием, без пароля"
+
+msgid "Open (no password)"
+msgstr "Открытая (без пароля)"
+
+msgid "not available"
+msgstr "недоступно"
+
+msgid "Hide"
+msgstr "Скрыть"
+
+msgid "Generate"
+msgstr "Сгенерировать"
+
+msgid "Show"
+msgstr "Показать"
+
+msgid "This radio is off. Turn it on under Network > Wireless."
+msgstr "Этот радиомодуль выключен. Включите его в разделе «Сеть» > «Беспроводная сеть»."
+
+msgid "Choose an identity"
+msgstr "Выберите identity"
+
+msgid "the router's identity"
+msgstr "identity роутера"
+
+msgid "Same as the router: this Wi-Fi uses the router's connection."
+msgstr "Как у роутера: этот Wi-Fi использует соединение роутера."
+
+msgid "This Wi-Fi gets its own Ziti connection, separate from the router's."
+msgstr "У этого Wi-Fi будет своё соединение Ziti, отдельное от роутера."
+
+msgid "Default"
+msgstr "По умолчанию"
+
+msgid "Anyone within radio range can join without a password and gets everything this network's identity allows, including an exit if it has one."
+msgstr "Любой в зоне действия сети подключится без пароля и получит всё, что разрешает identity этой сети, включая выход, если он есть."
+
+msgid "I understand, make it an open network"
+msgstr "Понимаю, сделать сеть открытой"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Create Wi-Fi"
+msgstr "Создать Wi-Fi"
+
+msgid "The name must be 1 to 32 characters."
+msgstr "Имя должно быть от 1 до 32 символов."
+
+msgid "Enter a password of 8 to 63 characters, or press Generate."
+msgstr "Введите пароль от 8 до 63 символов или нажмите «Сгенерировать»."
+
+msgid "The password must be 8 to 63 letters, digits or signs (no accents)."
+msgstr "Пароль должен состоять из 8–63 латинских букв, цифр или знаков."
+
+msgid "The password must not be 64 hex digits."
+msgstr "Пароль не должен состоять из 64 шестнадцатеричных цифр."
+
+msgid "Choose at least one band."
+msgstr "Выберите хотя бы один диапазон."
+
+msgid "Choose an identity."
+msgstr "Выберите identity."
+
+msgid "The router is not set to one identity yet. Choose it first."
+msgstr "Сначала выберите, какую identity использует роутер."
+
+msgid "The number of clients must be from 0 to 250."
+msgstr "Число клиентов должно быть от 0 до 250."
+
+msgid "DNS servers must be IPv4 addresses."
+msgstr "DNS-серверы должны быть адресами IPv4."
+
+msgid "Save the Wi-Fi network"
+msgstr "Сохранить Wi-Fi сеть"
+
+msgid "Create the Wi-Fi network"
+msgstr "Создать Wi-Fi сеть"
+
+msgid "The network will be changed. Other Wi-Fi networks on the same radio may reconnect briefly."
+msgstr "Сеть будет изменена. Другие Wi-Fi сети на том же радиомодуле могут ненадолго переподключиться."
+
+msgid "The network will be created. Other Wi-Fi networks on the same radio may reconnect briefly."
+msgstr "Сеть будет создана. Другие Wi-Fi сети на том же радиомодуле могут ненадолго переподключиться."
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Create"
+msgstr "Создать"
+
+msgid "Wi-Fi network"
+msgstr "Wi-Fi сеть"
+
+msgid "Working..."
+msgstr "Выполняется…"
+
+msgid "The Wi-Fi network was not changed"
+msgstr "Wi-Fi сеть не изменена"
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "The Wi-Fi network is ready."
+msgstr "Wi-Fi сеть готова."
+
+msgid "Change the router identity"
+msgstr "Смена identity роутера"
+
+msgid "The router will stop using Ziti. Identities stay in the list. The tunnel stops."
+msgstr "Роутер перестанет использовать Ziti. Все identity останутся в списке. Туннель остановится."
+
+msgid "The router will use only %s. Other identities stay in the list and are not loaded. The tunnel restarts and connections drop for a few seconds."
+msgstr "Роутер будет использовать только %s. Остальные identity останутся в списке и не загружаются. Туннель перезапустится, соединения прервутся на несколько секунд."
+
+msgid "Changing the router identity. This takes about 10 seconds..."
+msgstr "Меняется identity роутера. Это займёт около 10 секунд…"
+
+msgid "Done."
+msgstr "Готово."
+
+msgid "Cannot change the router identity: %s"
+msgstr "Не удалось сменить identity роутера: %s"
+
+msgid "The state may have changed. Close this window to see the current one."
+msgstr "Состояние могло измениться. Закройте это окно, чтобы увидеть текущее."
+
+msgid "Use"
+msgstr "Использовать"
+
+msgid "Choose which identity the router uses first, then enroll."
+msgstr "Сначала выберите, какую identity использует роутер, затем выполните Enroll."
+
+msgid "Enrolling..."
+msgstr "Выполняется Enroll…"
+
+msgid "Contacting the controller and enrolling the identity..."
+msgstr "Связь с контроллером и Enroll identity…"
+
+msgid "Identity added to the list."
+msgstr "Identity добавлена в список."
+
+msgid "Enrollment failed. %s"
+msgstr "Не удалось выполнить Enroll. %s"
+
+msgid "Password"
+msgstr "Пароль"
+
+msgid "8 to 63 characters."
+msgstr "От 8 до 63 символов."
+
+msgid "Advanced"
+msgstr "Дополнительно"
+
+msgid "Hide the name"
+msgstr "Скрыть имя"
+
+msgid "The name is not announced. Clients must type it."
+msgstr "Имя не объявляется. Клиенты вводят его вручную."
+
+msgid "Keep clients apart"
+msgstr "Изолировать клиентов"
+
+msgid "Clients of this Wi-Fi cannot reach each other."
+msgstr "Клиенты этого Wi-Fi не видят друг друга."
+
+msgid "Number of clients"
+msgstr "Число клиентов"
+
+msgid "0 means no limit."
+msgstr "0 — без ограничения."
+
+msgid "DNS servers"
+msgstr "DNS-серверы"
+
+msgid "Servers that answer names Ziti does not know. They are asked only through Ziti. Leave this untouched for the default: 1.1.1.1 with its own Ziti connection, none when the Wi-Fi shares the router's connection. Clear it for none."
+msgstr "Серверы, которые отвечают на имена, неизвестные Ziti. К ним обращаются только через Ziti. Не трогайте поле, чтобы оставить значение по умолчанию: 1.1.1.1 при своём соединении Ziti, пусто, если Wi-Fi использует соединение роутера. Очистите поле, чтобы серверов не было."
+
+msgid "Turn off this Wi-Fi? Devices connected to it will be disconnected."
+msgstr "Выключить этот Wi-Fi? Подключённые устройства будут отключены."
+
+msgid "Turn off"
+msgstr "Выключить"
+
+msgid "Turn on"
+msgstr "Включить"
+
+msgid "No problems found."
+msgstr "Проблем не найдено."
+
+msgid "Repair"
+msgstr "Исправить"
+
+msgid "Check"
+msgstr "Проверить"
+
+msgid "Delete the Wi-Fi network? The identity stays in the identity list."
+msgstr "Удалить Wi-Fi сеть? Identity останется в списке."
+
+msgid "The Wi-Fi network was deleted."
+msgstr "Wi-Fi сеть удалена."
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Wi-Fi through Ziti"
+msgstr "Wi-Fi через Ziti"
+
+msgid "Kill switch: this network has no way out except through Ziti. If Ziti is not working, nothing opens."
+msgstr "Защита от утечек: у этой сети нет другого выхода, кроме Ziti. Если Ziti не работает, ничего не открывается."
+
+msgid "Cannot read the state of the Wi-Fi network: %s"
+msgstr "Не удалось получить состояние Wi-Fi сети: %s"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Create the network"
+msgstr "Создание сети"
+
+msgid "Security"
+msgstr "Защита"
+
+msgid "Some kinds are greyed out: the installed Wi-Fi software cannot do them."
+msgstr "Часть вариантов недоступна: установленное Wi-Fi ПО их не поддерживает."
+
+msgid "Enroll new (JWT)"
+msgstr "Enroll новой (JWT)"
+
+msgid "The Wi-Fi uses exactly one identity. Nothing is chosen for you."
+msgstr "Wi-Fi использует ровно одну identity. За вас ничего не выбирается."
+
+msgid "Saving may make other Wi-Fi networks on the same radio reconnect briefly."
+msgstr "При сохранении другие Wi-Fi сети на том же радиомодуле могут ненадолго переподключиться."
+
+msgid "Details"
+msgstr "Подробности"
+
+msgid "Cannot check the Wi-Fi network."
+msgstr "Не удалось проверить Wi-Fi сеть."
+
+msgid "Cannot read the state of the Wi-Fi network."
+msgstr "Не удалось прочитать состояние Wi-Fi сети."
+
+msgid "Error: %s"
+msgstr "Ошибка: %s"
+
+msgid "Identity added to the list. Choose it in the list when you want this Wi-Fi to use it."
+msgstr "Identity добавлена в список. Выберите её в списке, когда захотите использовать её для этого Wi-Fi."
+
+msgid "No identities yet. Enroll one here or on the Identities page."
+msgstr "Identity ещё нет. Выполните Enroll здесь или на странице «Identities»."
+
+msgid "Nothing opens: the Wi-Fi is not on the air. Check that the radio is on under Network > Wireless. On some 5 GHz channels the start takes up to ten minutes, because the router listens for radar first."
+msgstr "Ничего не открывается: Wi-Fi не вещает. Проверьте, что радиомодуль включён в разделе «Сеть > Беспроводная сеть». На некоторых каналах 5 ГГц запуск занимает до десяти минут: роутер сначала проверяет, нет ли сигналов радара."
+
+msgid "Nothing opens: the name server of this network is not running."
+msgstr "Ничего не открывается: не работает сервер имён этой сети."
+
+msgid "The bridge of this Wi-Fi does not exist."
+msgstr "Мост этой Wi-Fi сети не существует."
+
+msgid "The change did not work, and the old settings could not be put back completely. Press Check and then Delete or Save."
+msgstr "Изменение не удалось, и старые настройки вернулись не полностью. Нажмите «Проверить», затем «Удалить» или «Сохранить»."
+
+msgid "The identity file of this Wi-Fi no longer exists."
+msgstr "Файл identity этой Wi-Fi сети больше не существует."
+
+msgid "Cannot change the router identity."
+msgstr "Не удалось сменить identity роутера."
+
+msgid "Choose the security."
+msgstr "Выберите тип защиты."
+
+msgid "Parts of this network were changed by hand, so it may not be closed. Press Check to see them."
+msgstr "Части этой сети изменены вручную, поэтому она может быть не закрыта. Нажмите «Проверить», чтобы увидеть, какие."
+
+msgid "Ziti names work. Other names do not resolve, because no public DNS server is set under Advanced."
+msgstr "Имена Ziti работают. Остальные имена не разрешаются: в разделе «Дополнительно» не указан публичный DNS-сервер."
+
+msgid "The router identity changed, but the Wi-Fi service did not follow. Press Check."
+msgstr "Identity роутера сменилась, но служба Wi-Fi не последовала за ней. Нажмите «Проверить»."
+
+msgid "There are unsaved changes in LuCI (%s). Save or discard them, then try again."
+msgstr "В LuCI есть несохранённые изменения (%s). Сохраните или отмените их и повторите."
+
+msgid "This Wi-Fi has no identity chosen."
+msgstr "Для этого Wi-Fi не выбрана identity."
+
+msgid "network settings"
+msgstr "настройки сети"
+
+msgid "The %s network starts later: on this channel the router has to listen for radar first. That takes from one to ten minutes."
+msgstr "Сеть %s появится позже: на этом канале роутер сначала должен убедиться, что нет радаров. Это занимает от одной до десяти минут."
+
+msgid "Parts of a deleted Wi-Fi network are still on the router. They do nothing. Create the network again, or remove them."
+msgstr "На роутере остались части удалённой сети Wi-Fi. Они ничего не делают. Создайте сеть заново или удалите их."
+
+msgid "Remove the leftovers"
+msgstr "Удалить остатки"

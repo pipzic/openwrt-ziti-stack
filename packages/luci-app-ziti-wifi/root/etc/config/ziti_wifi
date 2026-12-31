@@ -1,0 +1,14 @@
+#
+# Settings of the Wi-Fi network of luci-app-ziti-wifi. The network itself is made and
+# removed by the Create and Delete buttons (or /usr/libexec/ziti-wifi/ziti-wifi).
+#
+
+config network 'ziti_wifi'
+	option schema '1'
+	option enabled '1'
+	# The one identity of the Wi-Fi: a name from /etc/ziti/identities. Empty: none, the
+	# network stays closed. Equal to ziti.main.identity: the Wi-Fi uses the router's tunnel.
+	option identity ''
+	# Public resolvers, asked only through the tunnel. Unset: 1.1.1.1 for an identity of its
+	# own, none when the router's tunnel is shared. One empty item: none.
+	# list dns_public '1.1.1.1'

@@ -72,7 +72,7 @@ case_fetch() {
 	trust_feed
 	use_feed "$FEED"
 	retry apk update
-	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti ucode-mod-socket ip-full
+	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti luci-app-ziti-wifi uhttpd ucode-mod-socket ip-full
 }
 
 case_install() {
@@ -98,6 +98,32 @@ case_install() {
 	# The mixed-architecture database must stay usable for later commands.
 	apk list -I ziti-edge-tunnel | grep -q '^ziti-edge-tunnel-' || fail "apk lost the installed package"
 
+	# The Wi-Fi package is optional: the two above did not pull it in, nothing depends on it, and
+	# the feed has it. It comes only when asked for by name (install.sh passes the names to apk).
+	apk info -e luci-app-ziti-wifi >/dev/null 2>&1 && fail "luci-app-ziti-wifi was installed without being asked for"
+	apk info -R ziti-edge-tunnel luci-app-ziti | grep -q 'wifi' && fail "a default package depends on luci-app-ziti-wifi: $(apk info -R ziti-edge-tunnel luci-app-ziti)"
+	apk list luci-app-ziti-wifi | grep -q '^luci-app-ziti-wifi-' || fail "the feed has no luci-app-ziti-wifi"
+	retry apk add --no-scripts luci-app-ziti-wifi
+	apk info -e luci-app-ziti-wifi >/dev/null || fail "luci-app-ziti-wifi is not installed after apk add"
+	apk info -R luci-app-ziti-wifi | grep -v ' depends on' | grep -q 'ziti-edge-tunnel' || fail "luci-app-ziti-wifi does not depend on ziti-edge-tunnel"
+	apk info -R luci-app-ziti-wifi | grep -v ' depends on' | grep -q 'luci-app-ziti' || fail "luci-app-ziti-wifi does not depend on luci-app-ziti"
+	for f in /usr/libexec/ziti-wifi/ziti-wifi /etc/init.d/ziti-wifi /usr/libexec/rpcd/ziti_wifi; do
+		[ -x "$f" ] || fail "$f is missing or not executable"
+		sh -n "$f" || fail "syntax error in $f"
+	done
+	for f in /usr/libexec/ziti-wifi/keeper /etc/hotplug.d/net/90-ziti-wifi; do
+		[ -e "$f" ] && { sh -n "$f" || fail "syntax error in $f"; }
+	done
+	[ -f /www/luci-static/resources/view/ziti/wifi.js ] || fail "the Wi-Fi LuCI view is missing"
+	[ -s /usr/lib/lua/luci/i18n/ziti-wifi.ru.lmo ] || fail "the Wi-Fi translation is missing"
+	[ -s /etc/iproute2/rt_tables.d/ziti_wifi.conf ] || fail "the routing table name file of the Wi-Fi is missing"
+	for f in /usr/share/rpcd/acl.d/luci-app-ziti-wifi.json /usr/share/luci/menu.d/luci-app-ziti-wifi.json; do
+		jsonfilter -i "$f" -e '@' >/dev/null || fail "$f is not valid JSON"
+	done
+	/usr/libexec/rpcd/ziti_wifi list | jsonfilter -e '@.apply' >/dev/null || fail "rpcd ziti_wifi list has no apply"
+	# Installing it changes nothing of the router's identity: the files of the router's packages.
+	[ -z "$(uci -q get ziti.main.identity)" ] || fail "installing the Wi-Fi package set ziti.main.identity"
+
 	# apk only warns about an untrusted index, so the update check must report it.
 	rm /etc/apk/keys/openwrt-ziti-stack.pem
 	result="$(check_update)"
@@ -106,19 +132,23 @@ case_install() {
 }
 
 case_wrong_key() {
+	local package
 	prepare
 	# Our key stays out: only OpenWrt's own key is trusted.
 	use_feed "$FEED"
 	apk update || true
-	if apk add --no-scripts ziti-edge-tunnel; then
-		fail "installed from an index signed by an untrusted key"
-	fi
-	# Prove the failure came from trust, not from an unreadable index.
-	apk --allow-untrusted list ziti-edge-tunnel | grep -q '^ziti-edge-tunnel-' \
-		|| fail "the index was not readable, so the check proved nothing"
+	for package in ziti-edge-tunnel luci-app-ziti luci-app-ziti-wifi; do
+		if apk add --no-scripts "$package"; then
+			fail "installed $package from an index signed by an untrusted key"
+		fi
+		# Prove the failure came from trust, not from an unreadable index.
+		apk --allow-untrusted list "$package" | grep -q "^$package-" \
+			|| fail "the index was not readable for $package, so the check proved nothing"
+	done
 }
 
 case_tampered() {
+	local package
 	prepare
 	trust_feed
 	mkdir -p /tmp/feed
@@ -135,6 +165,23 @@ case_tampered() {
 	fi
 	if apk list -I ziti-edge-tunnel | grep -q '^ziti-edge-tunnel-'; then
 		fail "a modified package is recorded as installed"
+	fi
+
+	# The same for the optional package alone: its dependencies are intact, it is not.
+	mkdir -p /tmp/feed-wifi
+	cp "$FEED"/* /tmp/feed-wifi/
+	for package in /tmp/feed-wifi/luci-app-ziti-wifi-*.apk; do
+		printf 'tampered' >> "$package"
+	done
+	use_feed /tmp/feed-wifi
+	retry apk update
+	apk list luci-app-ziti-wifi | grep -q '^luci-app-ziti-wifi-' \
+		|| fail "the index was not readable, so the check proved nothing (luci-app-ziti-wifi)"
+	if apk add --no-cache --no-scripts luci-app-ziti-wifi; then
+		fail "installed a modified luci-app-ziti-wifi"
+	fi
+	if apk list -I luci-app-ziti-wifi | grep -q '^luci-app-ziti-wifi-'; then
+		fail "a modified luci-app-ziti-wifi is recorded as installed"
 	fi
 }
 
@@ -160,7 +207,7 @@ case_guard_unit() {
 
 # The maintainer scripts, run for real: install both packages with their scripts, check what
 # setup creates, seed what the watchdog would have added, remove the packages and check that
-# nothing but what the README says stays. Scripts are the ones apk stored from the package, not
+# nothing but what docs/changes.md says stays. Scripts are the ones apk stored from the package, not
 # the source files. The container has no procd and no ubusd, and the scripts need neither to
 # reach this point:
 #  - procd_* in the init scripts and "ubus call" fail at once ("Connection failed") and are
@@ -176,6 +223,7 @@ case_guard_unit() {
 #    below, in the form the guard writes them (the marker "<table> <priority>" in
 #    /var/run/ziti-bypass, a routing rule, the terminal route of the table, the include section
 #    and its file, the cached service names and prefixes). That needs NET_ADMIN (scripts/test.sh).
+# The optional Wi-Fi package is installed, used and removed in the middle (lifecycle_wifi).
 # A compared /etc/config file is not byte for byte: uci rewrites a committed file without the
 # comments of the default one, so the comparison is "uci export".
 case_lifecycle() {
@@ -203,8 +251,9 @@ case_lifecycle() {
 		mkdir -p /var/cache/apk
 		ln -sfn /var/cache/apk /etc/apk/cache
 	fi
-	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti
-	retry apk add ziti-edge-tunnel luci-app-ziti
+	retry apk cache download --add-dependencies ziti-edge-tunnel luci-app-ziti luci-app-ziti-wifi
+	# One try: a second one would hide a script that failed.
+	apk add ziti-edge-tunnel luci-app-ziti
 	apk info -e ziti-edge-tunnel luci-app-ziti >/dev/null || fail "the packages are not installed"
 
 	# The scripts that apk stored must parse.
@@ -233,6 +282,9 @@ case_lifecycle() {
 	# The file list of the packages, for the check after the removal.
 	apk info -L ziti-edge-tunnel luci-app-ziti | grep -v ' contains:$' | grep . | sed 's#^/*#/#' > /tmp/lifecycle/files
 	[ "$(wc -l < /tmp/lifecycle/files)" -gt 10 ] || fail "apk lists too few files of the packages: $(cat /tmp/lifecycle/files)"
+
+	# The optional Wi-Fi package, installed, used and removed on top of this state.
+	lifecycle_wifi
 
 	# What the watchdog would have added (see the comment above the case).
 	ip rule add priority 100 lookup 1890 || fail "cannot add a routing rule (NET_ADMIN is missing)"
@@ -280,6 +332,115 @@ case_lifecycle() {
 	[ -f /etc/ziti/identities/seed.json ] || fail "an identity was removed with the package"
 	[ ! -e /etc/ziti/dns.saved ] || fail "/etc/ziti/dns.saved is left"
 	echo "ok: lifecycle (install, setup, removal)"
+}
+
+# What the Wi-Fi package leaves behind: nothing. ziti-edge-tunnel and luci-app-ziti are installed
+# (by case_lifecycle), identities and a router choice are the user's. The package is installed
+# WITH its scripts, the network is made by the package's own script, the package is removed
+# alone, and every file the others own must be as it was before the Wi-Fi package came.
+#  - The script runs with ZITI_WIFI_UCI_ONLY=1: it validates, writes and commits the UCI files
+#    and does nothing else (no reload, no start, no radio or wpad probe: there is no netifd,
+#    procd, ubus or radio here). The network section is a real radio-less one: a wifi-device
+#    is seeded, as a router with a Wi-Fi chip has it.
+#  - The identity of the Wi-Fi is the router's own (shared mode), so "ziti-wifi route" can add
+#    its default route to table 1910 on a veth device ziti0, which stands for the tunnel.
+#  - Not emulated: netifd (it would remove the ip rules and the bridge on a reload, so none are
+#    seeded; the rules are compared only to show that nothing added any) and the processes
+#    (procd starts none here; the check is that none is left).
+lifecycle_wifi() {
+	local d=/tmp/lifecycle/wifi f found
+	mkdir -p "$d"
+	cat > /etc/config/wireless <<'UCI'
+config wifi-device 'radio0'
+	option type 'mac80211'
+	option path 'platform/virtual'
+	option band '2g'
+	option channel '1'
+	option htmode 'HT20'
+UCI
+	[ -f /etc/config/network ] || touch /etc/config/network
+	echo '{}' > /etc/ziti/identities/router.json
+	echo '{}' > /etc/ziti/identities/other.json
+	uci set ziti.main.identity=router
+	uci commit ziti
+
+	# Before the Wi-Fi package: the settings of everyone else.
+	for f in wireless network dhcp firewall ziti; do uci export "$f" > "$d/$f.before"; done
+	cp /etc/config/ziti "$d/ziti.file.before"
+	sha256sum /etc/ziti/identities/* > "$d/identities.before"
+	ip -4 rule show > "$d/rules4.before"
+	ip -6 rule show > "$d/rules6.before"
+	ls /etc/rc.d > "$d/rc.before"
+	find /etc/ziti | sort > "$d/etcziti.before"
+
+	apk add luci-app-ziti-wifi
+	apk info -e luci-app-ziti-wifi >/dev/null || fail "luci-app-ziti-wifi is not installed"
+	apk info -L luci-app-ziti-wifi | grep -v ' contains:$' | grep . | sed 's#^/*#/#' > "$d/files"
+	[ "$(wc -l < "$d/files")" -gt 5 ] || fail "apk lists too few files of luci-app-ziti-wifi: $(cat "$d/files")"
+	[ -f /etc/config/ziti_wifi ] || fail "installation did not create /etc/config/ziti_wifi"
+	expect_equal "ziti.main.identity after the Wi-Fi install" "$(uci -q get ziti.main.identity)" router
+	# Nothing under /etc/ziti or in the ziti settings changed by the installation.
+	cmp -s /etc/config/ziti "$d/ziti.file.before" || fail "installing the Wi-Fi package changed /etc/config/ziti"
+	sha256sum /etc/ziti/identities/* | cmp -s - "$d/identities.before" || fail "installing the Wi-Fi package changed an identity file"
+
+	# Create the network.
+	ip link add ziti0 type veth peer name zsink0 || fail "cannot add a veth device (NET_ADMIN is missing)"
+	ip addr add 198.18.0.1/32 dev ziti0
+	ip link set ziti0 up
+	ip link set zsink0 up
+	( umask 077
+	printf '%s\n' 'SSID=Ziti Lifecycle' 'KEY=lifecycle-test-password' 'ENCRYPTION=psk2' 'BANDS=2g' \
+		'IDENTITY=router' 'HIDDEN=0' 'ISOLATE=1' 'MAXASSOC=0' > "$d/params" )
+	ZITI_WIFI_UCI_ONLY=1 /usr/libexec/ziti-wifi/ziti-wifi apply "$d/params" > "$d/apply.out" 2>&1 \
+		|| fail "the script could not create the network: $(tail -n 3 "$d/apply.out")"
+	expect_equal "mode of the created network" "$(/usr/libexec/ziti-wifi/ziti-wifi mode)" shared
+	/usr/libexec/ziti-wifi/ziti-wifi route
+	# The network exists: every file it is made of has a section of the package.
+	for f in wireless network dhcp firewall; do
+		uci export "$f" | grep -q 'ziti_wifi' || fail "the network left no ziti_wifi section in $f"
+	done
+	[ -n "$(ip route show table 1910)" ] || fail "table 1910 has no route, so the check that it is removed would prove nothing"
+	found="$(find /etc/ziti | sort | grep -vxFf "$d/etcziti.before" || true)"
+	[ -z "$found" ] || fail "the Wi-Fi package wrote under /etc/ziti: $found"
+
+	# Remove only the Wi-Fi package. Its prerm tears the network down.
+	ZITI_WIFI_UCI_ONLY=1 apk del luci-app-ziti-wifi
+	apk info -e luci-app-ziti-wifi >/dev/null 2>&1 && fail "luci-app-ziti-wifi is still installed"
+	apk info -e ziti-edge-tunnel luci-app-ziti >/dev/null || fail "removing the Wi-Fi package removed another package"
+
+	# The settings of everyone else are exactly as before.
+	for f in wireless network dhcp firewall ziti; do
+		uci export "$f" > "$d/$f.after"
+		cmp -s "$d/$f.before" "$d/$f.after" \
+			|| fail "$f differs after removing the Wi-Fi package: $(grep -vxFf "$d/$f.before" "$d/$f.after" | head -n 10) (missing: $(grep -vxFf "$d/$f.after" "$d/$f.before" | head -n 10))"
+	done
+	cmp -s /etc/config/ziti "$d/ziti.file.before" || fail "/etc/config/ziti is not byte for byte as before"
+	sha256sum /etc/ziti/identities/* | cmp -s - "$d/identities.before" || fail "an identity file differs after removing the Wi-Fi package"
+	expect_equal "ziti.main.identity after the removal" "$(uci -q get ziti.main.identity)" router
+	# Nothing of the package is left: rules, routes, tables, files, processes.
+	ip -4 rule show | cmp -s - "$d/rules4.before" || fail "IPv4 routing rules differ: $(ip -4 rule show)"
+	ip -6 rule show | cmp -s - "$d/rules6.before" || fail "IPv6 routing rules differ: $(ip -6 rule show)"
+	[ -z "$(ip -4 route show table 1910 2>/dev/null)" ] || fail "routes left in table 1910: $(ip -4 route show table 1910)"
+	[ -z "$(ip -6 route show table 1910 2>/dev/null)" ] || fail "IPv6 routes left in table 1910"
+	if nft list ruleset 2>/dev/null | grep -qi ziti_wifi; then
+		fail "nft rules of the Wi-Fi network are left: $(nft list ruleset | grep -i ziti_wifi | head -n 5)"
+	fi
+	[ -f /etc/config/ziti_wifi ] && fail "/etc/config/ziti_wifi is left"
+	ls /etc/rc.d > "$d/rc.after"
+	cmp -s "$d/rc.before" "$d/rc.after" || fail "init links differ after the removal: $(grep -vxFf "$d/rc.before" "$d/rc.after") (missing: $(grep -vxFf "$d/rc.after" "$d/rc.before"))"
+	while IFS= read -r f; do
+		[ -e "$f" ] || [ -L "$f" ] && fail "a file of luci-app-ziti-wifi is left: $f"
+	done < "$d/files"
+	for f in /etc/ziti-wifi /var/run/ziti-wifi /tmp/.ziti-wifi /var/run/ziti-wifi.lock /etc/iproute2/rt_tables.d/ziti_wifi.conf; do
+		[ -e "$f" ] && fail "$f is left"
+	done
+	for f in /proc/[0-9]*; do
+		if tr '\0' ' ' < "$f/cmdline" 2>/dev/null | grep -q -e 'ziti[-]wifi' -e 'dnsmasq.* 5310'; then
+			fail "a process of the Wi-Fi network is left: $(tr '\0' ' ' < "$f/cmdline")"
+		fi
+	done
+	ip link del ziti0 2>/dev/null || true
+	echo "ok: lifecycle (wifi package: install, network, removal; everything else as before)"
 }
 
 # Which identity the tunneler loads, with the real binary and the real init script of the
@@ -408,19 +569,13 @@ identity_stop_tunneler() {
 		n=$((n + 1))
 	done
 	[ -n "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || return 0
-	# Seen once in CI, never again in 30 tries: the process was already ending by itself (its
-	# only identity was off) when the signal came. A router's procd kills it after 5 seconds, so
-	# this does too, and shows what there is to see.
-	echo "note: the tunneler does not end on SIGTERM; killing it"
+	# This happened before exit-on-signal.patch, once in about 25 stops: show what there is to see.
 	for n in $(pidof ziti-edge-tunnel); do
-		grep -E '^(State|PPid|Threads|SigPnd|SigBlk|SigCgt)' "/proc/$n/status" | tr '\n' ' '
-		cat "/proc/$n/wchan" 2>/dev/null; echo
+		grep -E '^(State|Threads|ShdPnd|SigBlk|SigCgt)' "/proc/$n/status" | tr '\n' ' '
+		echo
 	done
 	tail -n 5 /tmp/identity-test/zet.out 2>/dev/null
-	# shellcheck disable=SC2046
-	kill -9 $(pidof ziti-edge-tunnel) 2>/dev/null || true
-	sleep 1
-	[ -z "$(pidof ziti-edge-tunnel 2>/dev/null)" ] || fail "the tunneler cannot be killed"
+	fail "the tunneler does not stop"
 	rm -rf /tmp/.ziti
 }
 
@@ -567,6 +722,21 @@ identity_expect_no_instance() {
 	[ ! -s /tmp/identity-test/procd.log ] || fail "$1: the init script started an instance: $(cat /tmp/identity-test/procd.log)"
 }
 
+# The Wi-Fi network never lets a packet or a DNS query out to the internet, in every state of
+# the kill-switch table (tests/killswitch.sh explains the stand and what is emulated). It needs
+# NET_ADMIN, SYS_ADMIN and the sysctls that scripts/test.sh passes. The official packages the
+# stand uses are installed first, with their scripts: ip-full replaces the BusyBox ip. The
+# stand replaces the container's default route, so nothing is installed afterwards.
+case_killswitch() {
+	prepare
+	trust_feed
+	use_feed "$FEED"
+	retry apk update
+	retry apk add ip-full uhttpd ucode-mod-socket
+	retry apk add --no-scripts ziti-edge-tunnel luci-app-ziti luci-app-ziti-wifi
+	/bin/sh /repo/tests/killswitch.sh
+}
+
 case "$test_case" in
 	fetch)     case_fetch ;;
 	install)   case_install ;;
@@ -576,6 +746,7 @@ case "$test_case" in
 	guard-unit) case_guard_unit ;;
 	lifecycle) case_lifecycle ;;
 	identity)  case_identity ;;
+	killswitch) case_killswitch ;;
 	*)         fail "unknown test case: $test_case" ;;
 esac
 echo "PASS: $test_case on $release"

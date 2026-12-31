@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# keeper -- stuck-process supervision of the Wi-Fi's own tunneler, nothing else.
+#
+# A frozen tunneler keeps its tun device, and the device drops what enters it: the Wi-Fi is
+# closed, but it never recovers. Every 15 seconds the keeper asks the tunneler for its
+# state. After 3 failed answers in a row, and not within 60 seconds of the process
+# starting, it kills the process; procd starts a new one. No repair, no other loop.
+#
+# Runs only while the second tunneler runs (own mode); the init script starts both.
+
+set -u
+
+ZET=/usr/bin/ziti-edge-tunnel
+IPC=/tmp/.ziti-wifi/
+PIDFILE=/var/run/ziti-wifi-tunnel.pid
+PROC=/proc
+INTERVAL=15
+LIMIT=3
+GRACE=60
+
+log() { logger -t ziti-wifi "$*"; }
+
+# Run a command with its output in a file, killing it after $2 seconds (the same helper as
+# the guard: a frozen tunneler never answers its control socket).
+bounded() {
+	local out="$1" limit="$2" pid timer rc
+	shift 2
+	"$@" > "$out" 2>/dev/null &
+	pid=$!
+	( s=; trap 'kill "$s" 2>/dev/null; exit 0' TERM; sleep "$limit" & s=$!; wait "$s"; kill "$pid" 2>/dev/null ) &
+	timer=$!
+	wait "$pid" 2>/dev/null
+	rc=$?
+	kill "$timer" 2>/dev/null
+	wait "$timer" 2>/dev/null
+	return "$rc"
+}
+
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+KEEPER_PID=
+KEEPER_SINCE=0
+KEEPER_FAILS=0
+
+# One look. The pid is the one procd wrote; a new pid starts the grace time again.
+keeper_step() {
+	local pid now out
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	now=$(uptime_s)
+	# A stale pid file may name a process that is not ours any more: it is never killed.
+	if [ -z "$pid" ] || [ ! -d "$PROC/$pid" ] || ! cat "$PROC/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q 'ziti-wifi-tunnel'; then
+		KEEPER_PID=
+		KEEPER_FAILS=0
+		return 0
+	fi
+	if [ "$pid" != "$KEEPER_PID" ]; then
+		KEEPER_PID=$pid
+		KEEPER_SINCE=$now
+		KEEPER_FAILS=0
+	fi
+	[ $((now - KEEPER_SINCE)) -ge "$GRACE" ] || return 0
+	out=$(mktemp) || return 0
+	if bounded "$out" 5 env "ZITI_IPC_DIR=$IPC" "$ZET" tunnel_status && [ -s "$out" ]; then
+		KEEPER_FAILS=0
+	else
+		KEEPER_FAILS=$((KEEPER_FAILS + 1))
+	fi
+	rm -f "$out"
+	if [ "$KEEPER_FAILS" -ge "$LIMIT" ]; then
+		log "the Wi-Fi tunneler (pid $pid) does not answer; killing it"
+		kill -9 "$pid" 2>/dev/null
+		KEEPER_FAILS=0
+		KEEPER_PID=
+	fi
+	return 0
+}
+
+[ -z "${ZITI_WIFI_SOURCE_ONLY:-}" ] || return 0
+
+while :; do
+	keeper_step
+	sleep "$INTERVAL"
+done

@@ -24,12 +24,20 @@ docker run --rm --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$work:/out"
   _ "$release"
 docker import --platform linux/arm64 "$work"/openwrt-*-rootfs.tar.gz "$IMAGE" >/dev/null
 
-for test_case in fetch install wrong-key tampered binary guard-unit lifecycle identity; do
+for test_case in fetch install wrong-key tampered binary guard-unit lifecycle identity killswitch; do
   printf '=== %s: %s\n' "$release" "$test_case"
   # The binary case adds an nft rule in the container's own network namespace, and the
-  # lifecycle case a routing rule and a route.
+  # lifecycle case a routing rule, a route and a veth device. The killswitch case builds
+  # network namespaces (NET_ADMIN and SYS_ADMIN; Docker's AppArmor profile forbids the mount
+  # that "ip netns add" needs), forwards between them (the sysctls) and needs IPv6 on.
   caps=()
-  case "$test_case" in binary|lifecycle) caps=(--cap-add NET_ADMIN) ;; esac
+  case "$test_case" in
+    binary|lifecycle) caps=(--cap-add NET_ADMIN) ;;
+    killswitch)
+      caps=(--cap-add NET_ADMIN --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+        --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1
+        --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0) ;;
+  esac
   docker run --rm --platform linux/arm64 "${caps[@]}" \
     --env "ZET_VERSION=$expect_version" \
     --volume "$cache:/apk-cache" --volume "$feed:/feed:ro" --volume "$ROOT/scripts:/test:ro" --volume "$ROOT:/repo:ro" \

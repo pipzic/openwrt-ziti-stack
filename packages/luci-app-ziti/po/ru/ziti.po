@@ -574,6 +574,12 @@ msgstr "Роутер не использует эту identity. Сначала �
 msgid "This identity is used by the router. Choose another identity or None first."
 msgstr "Эту identity использует роутер. Сначала выберите другую identity или «Нет»."
 
+msgid "This identity is used by the Wi-Fi network. Change the Wi-Fi identity first."
+msgstr "Эту identity использует сеть Wi-Fi. Сначала смените identity у Wi-Fi."
+
+msgid "Used by the Wi-Fi network"
+msgstr "Используется сетью Wi-Fi"
+
 msgid "Choose which identity the router uses first, then enroll."
 msgstr "Сначала выберите identity для роутера, потом добавляйте новую."
 
@@ -600,6 +606,12 @@ msgstr "Одноразовый файл .jwt с контроллера. Identity
 
 msgid "No identity chosen or enrolled for the router"
 msgstr "Для роутера не выбрана и не добавлена ни одна identity"
+
+msgid "Log level"
+msgstr "Уровень логов"
+
+msgid "The router identity changed, but the Wi-Fi service did not follow. Open the Wi-Fi tab and press Check."
+msgstr "Identity роутера сменилась, но служба Wi-Fi не последовала за ней. Откройте вкладку Wi-Fi и нажмите «Проверить»."
 
 msgid "Cannot change the router identity."
 msgstr "Не удалось сменить identity роутера."

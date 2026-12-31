@@ -1,0 +1,146 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2026 OpenZiti contributors
+# Apache-2.0
+#
+# procd init for the Wi-Fi network of luci-app-ziti-wifi. What runs follows from ziti-wifi
+# plan: nothing while no network exists or it is switched off; the Ziti-only DNS (instance
+# dns) otherwise; and, only for an identity of its own, the second tunneler with its keeper
+# (instances tunnel and keeper). Start again ("reload") after any change: procd keeps what
+# did not change and stops what the plan no longer lists. The ziti_wifi trigger is the only
+# one: a change of the router's identity reaches this service from ziti-boot-guard, which
+# stops the second tunneler first (stop_tunnel) and reloads this service last.
+#
+#!NOTE: nothing here writes ziti.* or anything under /etc/ziti.
+
+# shellcheck disable=SC2034 # read by rc.common
+START=99
+STOP=10
+USE_PROCD=1
+# shellcheck disable=SC2034 # read by rc.common
+EXTRA_COMMANDS="stop_tunnel"
+EXTRA_HELP="	stop_tunnel	Stop the second tunneler and its supervision only"
+
+ZW=/usr/libexec/ziti-wifi/ziti-wifi
+TUNNEL=/usr/libexec/ziti-wifi/ziti-wifi-tunnel
+KEEPER=/usr/libexec/ziti-wifi/keeper
+DNSMASQ=/usr/sbin/dnsmasq
+RUN=/var/run/ziti-wifi
+# The second tunneler's state directory: in RAM, empty at every start, so an entry left by
+# an earlier choice can never be counted by the guard.
+STATE_DIR=$RUN/state
+PIDFILE=/var/run/ziti-wifi-tunnel.pid
+DNS_PORT=5310
+TUN_NAME=ziti_wifi0
+TUN_TABLE=1910
+IPC_DIR=/tmp/.ziti-wifi/
+# Not the router's range: the guard's rules cover 198.18.0.0/16 only.
+DNS_RANGE=198.19.0.1/16
+
+# Map UCI log_level to ZET --verbose 0..6, as the router's init script does.
+verbosity_for() {
+	case "$1" in
+		TRACE)   echo 6 ;;
+		VERBOSE) echo 5 ;;
+		DEBUG)   echo 4 ;;
+		WARN)    echo 2 ;;
+		ERROR)   echo 1 ;;
+		NONE)    echo 0 ;;
+		*)       echo 3 ;;
+	esac
+}
+
+# The second tunneler runs at the router's log level; only read.
+log_verbosity() {
+	local v
+	v=$(uci -q get ziti.main.log_level 2>/dev/null | tr 'a-z' 'A-Z')
+	verbosity_for "$v"
+}
+
+start_service() {
+	local exists=0 enabled=0 mode='' addr='' resolver='' dns='' file='' tunnel=0 running=0 reason='' k v d
+	[ -x "$ZW" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in
+			exists) exists=$v ;;
+			enabled) enabled=$v ;;
+			mode) mode=$v ;;
+			addr) addr=$v ;;
+			resolver) resolver=$v ;;
+			dns) dns=$v ;;
+			file) file=$v ;;
+			tunnel) tunnel=$v ;;
+			running) running=$v ;;
+			reason) reason=$v ;;
+		esac
+	done <<EOF
+$("$ZW" plan)
+EOF
+	# No network, or switched off: no instance, so procd stops what ran before.
+	[ "$exists" = 1 ] && [ "$enabled" = 1 ] || return 0
+
+	# Only the mode "shared" has a default route in the table, and only while ziti0 is up;
+	# the hotplug script adds it when ziti0 appears later.
+	"$ZW" route
+
+	# DNS: asks the Ziti resolver, then the public ones, all from the router's address in
+	# the Wi-Fi subnet, so the rules send the queries into the table. The command does not
+	# depend on the bridge: dnsmasq stops at once while the address is missing at boot, and
+	# procd starts it again every few seconds.
+	set -- "$DNSMASQ" -C /dev/null -k -p "$DNS_PORT" --pid-file= --bind-interfaces \
+		--listen-address="$addr" --no-resolv --no-hosts --strict-order --cache-size=0 \
+		--server="$resolver@$addr"
+	for d in $dns; do set -- "$@" --server="$d@$addr"; done
+	procd_open_instance dns
+	procd_set_param command "$@"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	if [ "$tunnel" != 1 ]; then
+		case "$mode" in
+			own) logger -t ziti-wifi "the second tunneler does not start: $reason" ;;
+			router_choice_needed) logger -t ziti-wifi "the Wi-Fi stays closed: the router has no identity chosen yet" ;;
+		esac
+		return 0
+	fi
+
+	# A running process keeps its directory; a new one starts with an empty one.
+	if [ "$running" != 1 ]; then
+		rm -rf "${STATE_DIR:?}"
+		mkdir -p "$STATE_DIR"
+		chmod 0700 "$RUN" "$STATE_DIR"
+	fi
+	procd_open_instance tunnel
+	procd_set_param env ZITI_TUN_NAME="$TUN_NAME" ZITI_TUN_TABLE="$TUN_TABLE" \
+		ZITI_IPC_DIR="$IPC_DIR" ZITI_SYSLOG_IDENT=ziti-wifi-tunnel
+	procd_set_param command "$TUNNEL" run --identity-dir "$STATE_DIR" -i "$file" \
+		--dns-ip-range "$DNS_RANGE" --verbose "$(log_verbosity)"
+	procd_set_param pidfile "$PIDFILE"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	procd_open_instance keeper
+	procd_set_param command "$KEEPER"
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+# Stop the second tunneler and its keeper, and wait until the process is gone: the identity
+# file must be free before another process takes it. The DNS stays, and so does every rule.
+stop_tunnel() {
+	local i=0
+	procd_kill ziti-wifi tunnel
+	procd_kill ziti-wifi keeper
+	while [ -n "$("$ZW" tunnel-pids)" ] && [ "$i" -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger ziti_wifi
+}

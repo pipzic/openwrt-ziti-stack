@@ -1,0 +1,443 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# rpcd backend for luci-app-ziti-wifi (ubus object ziti_wifi).
+#
+# Implements the JSON-stdin/stdout protocol expected by /usr/sbin/rpcd:
+#
+#   $0 list                -> prints a JSON object describing methods
+#   $0 call <method>       -> reads JSON args from stdin, prints JSON result
+#
+# The logic is in /usr/libexec/ziti-wifi/ziti-wifi; this file checks the form, hands the
+# values over and turns the answer into JSON. The Wi-Fi password travels only in a private
+# file (mode 0600, in RAM) that the script reads and deletes. It is never an argument of a
+# command, never written to a log, and never part of an answer.
+#
+# apply, set_enabled and delete answer at once and run in the background; job_status gives
+# their answer. While one runs, the script's progress lines ("step <word>") show in it.
+
+set -u
+
+WIFI="/usr/libexec/ziti-wifi/ziti-wifi"
+IDENT_DIR="/etc/ziti/identities"
+JOB_DIR="/var/run/ziti-wifi-job"
+
+# ---------- helpers ----------
+
+# emit_error "code" "message": jshn escapes whatever the message holds. It reads unset
+# variables, so it runs in a subshell without set -u.
+emit_error() {
+	(
+		set +u
+		# shellcheck disable=SC1091
+		. /usr/share/libubox/jshn.sh
+		json_init
+		json_add_object error
+		json_add_string code "$1"
+		json_add_string message "$2"
+		json_close_object
+		json_dump
+	)
+}
+
+# Text for a JSON string, without the quotes: backslash and quote escaped, control
+# characters dropped. Every value of ours that did not come from a fixed list goes through it.
+jesc() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | LC_ALL=C tr -d '\000-\037\177'
+}
+
+# An identity id is a file name in the common list: no path, and not a reserved word.
+valid_id() {
+	case "$1" in
+		''|.|..|none|config|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+}
+
+# The value of a field of the request; nothing, with status 1, when it is absent.
+ARGS=""
+field() { printf '%s' "$ARGS" | jsonfilter -e "@.$1" 2>/dev/null; }
+
+# Length in bytes, and the same text with its control characters removed.
+bytes() { printf '%s' "$1" | wc -c | tr -d ' '; }
+no_ctrl() { printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'; }
+
+# ---------- background jobs ----------
+# LuCI gives up on a request after 20 seconds, and building a network takes longer.
+# One job runs at a time; its JSON answer stays until the next one starts.
+
+# A written result means the job is done: without procd to reap it, as in a container,
+# the finished process lingers as a zombie, and kill -0 still finds it.
+job_running() {
+	[ ! -e "$JOB_DIR/result" ] && [ -s "$JOB_DIR/pid" ] && kill -0 "$(cat "$JOB_DIR/pid")" 2>/dev/null
+}
+
+# One job at a time: the lock directory is taken before anything is staged, so two
+# calls cannot both start. The call that took it leaves its pid there; a lock is taken
+# over only when neither that call nor a job is alive and it is older than a few seconds.
+job_lock() {
+	local owner age
+	mkdir -p "$JOB_DIR"
+	chmod 0700 "$JOB_DIR"
+	if mkdir "$JOB_DIR/lock" 2>/dev/null; then
+		echo "$$" > "$JOB_DIR/lock/owner"
+		return 0
+	fi
+	owner=$(cat "$JOB_DIR/lock/owner" 2>/dev/null)
+	age=$(( $(date +%s) - $(date -r "$JOB_DIR/lock" +%s 2>/dev/null || date +%s) ))
+	if job_running || { [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; } || [ "$age" -lt 5 ]; then
+		emit_error "busy" "$(cat "$JOB_DIR/name" 2>/dev/null)"
+		return 1
+	fi
+	rm -rf "$JOB_DIR/lock"
+	if mkdir "$JOB_DIR/lock" 2>/dev/null; then
+		echo "$$" > "$JOB_DIR/lock/owner"
+		return 0
+	fi
+	emit_error "busy" ""
+	return 1
+}
+
+# job_start <name> <function> [args...], with the lock held. The job gives it back.
+job_start() {
+	local name="$1"
+	shift
+	rm -f "$JOB_DIR/result" "$JOB_DIR/out"
+	echo "$name" > "$JOB_DIR/name"
+	( "$@" > "$JOB_DIR/result.new" 2>/dev/null; mv "$JOB_DIR/result.new" "$JOB_DIR/result"; rm -rf "$JOB_DIR/lock" ) \
+		</dev/null >/dev/null 2>&1 &
+	echo "$!" > "$JOB_DIR/pid"
+	printf '{"ok":true,"job":"%s"}\n' "$name"
+}
+
+method_job_status() {
+	local name step
+	name=$(cat "$JOB_DIR/name" 2>/dev/null)
+	if job_running; then
+		# The last progress line the script has printed so far, if any.
+		step=$(sed -n 's/^step \([a-z_]*\)$/\1/p' "$JOB_DIR/out" 2>/dev/null | tail -n 1)
+		printf '{"running":true,"job":"%s","step":"%s"}\n' "$name" "$step"
+	elif [ -s "$JOB_DIR/result" ]; then
+		printf '{"running":false,"job":"%s","result":%s}\n' "$name" "$(cat "$JOB_DIR/result")"
+	else
+		printf '{"running":false,"job":"%s"}\n' "$name"
+	fi
+}
+
+# run_script <secret> <subcommand> [file]: runs the script in a job and prints the answer.
+# The script's lines are "created <name>", "removed <name>", "warning <code> [arg]", "step
+# <word>" and, last on a failure, "error <code> <detail>". The exit status is 0 ok, 1 failed
+# and rolled back, 2 invalid parameter, 3 conflict. A text that holds the secret is dropped.
+run_script() {
+	local secret="$1" out rc line kind a b created="" removed="" warns="" code="" detail="" incomplete=0
+	shift
+	"$WIFI" "$@" > "$JOB_DIR/out" 2>/dev/null
+	rc=$?
+	out=$(cat "$JOB_DIR/out")
+	rm -f "$JOB_DIR/out"
+	while IFS= read -r line; do
+		# A line that holds the secret is dropped (the password is never an argument either).
+		[ -n "$secret" ] && case $line in *"$secret"*) continue ;; esac
+		kind=${line%% *}
+		a=${line#* }
+		[ "$a" = "$line" ] && a=""
+		b=${a#* }
+		[ "$b" = "$a" ] && b=""
+		a=${a%% *}
+		case $kind in
+			created) created="$created${created:+,}\"$(jesc "$a")\"" ;;
+			removed) removed="$removed${removed:+,}\"$(jesc "$a")\"" ;;
+			warning) warns="$warns${warns:+,}{\"code\":\"$(jesc "$a")\",\"arg\":\"$(jesc "$b")\"}" ;;
+			error)   code=$a; detail=$b ;;
+			rolled_back) [ "$a" != incomplete ] || incomplete=1 ;;
+		esac
+	done <<EOF
+$out
+EOF
+	if [ "$rc" -eq 0 ]; then
+		printf '{"ok":true,"created":[%s],"removed":[%s],"warnings":[%s]}\n' "$created" "$removed" "$warns"
+		return
+	fi
+	# A code outside [a-z_-] is not one of ours.
+	case $code in
+		''|*[!a-z_-]*)
+			case $rc in 2) code=invalid_args ;; 3) code=conflict ;; *) code=apply_failed ;; esac
+			detail="" ;;
+	esac
+	# The old settings could not be put back completely: say so, the user has to look.
+	[ "$incomplete" != 1 ] || { code=rollback_incomplete; detail=""; }
+	emit_error "$code" "$detail"
+}
+
+# ---------- methods ----------
+
+# The script's own JSON: the network, its identity and mode, the tunnel, the routes. The
+# password is not part of it.
+method_status() {
+	local out
+	if [ ! -x "$WIFI" ]; then
+		printf '{"installed":false}\n'
+		return
+	fi
+	out=$("$WIFI" status 2>/dev/null)
+	case $out in
+		'{'*) printf '%s\n' "$out" ;;
+		*)    emit_error "status_failed" "cannot read the state of the Wi-Fi network" ;;
+	esac
+}
+
+# The settings the form shows again for an existing network. Everything comes from UCI;
+# the key option of the access point is never read. dns_default is true when the user has
+# not set the servers, so the form leaves them alone.
+method_config() {
+	local enc hidden isolate maxassoc dns dns_default=false item list="" sec
+	for sec in ziti_wifi_2g ziti_wifi_5g; do
+		uci -q get "wireless.$sec" >/dev/null && break
+	done
+	enc=$(uci -q get "wireless.$sec.encryption")
+	hidden=$(uci -q get "wireless.$sec.hidden")
+	isolate=$(uci -q get "wireless.$sec.isolate")
+	maxassoc=$(uci -q get "wireless.$sec.maxassoc")
+	dns=$(uci -q get ziti_wifi.ziti_wifi.dns_public) || dns_default=true
+	for item in $dns; do
+		list="$list${list:+,}\"$(jesc "$item")\""
+	done
+	[ "$hidden" = 1 ] && hidden=true || hidden=false
+	[ "$isolate" = 0 ] && isolate=false || isolate=true
+	case $maxassoc in ''|*[!0-9]*) maxassoc=0 ;; esac
+	printf '{"encryption":"%s","hidden":%s,"isolate":%s,"maxassoc":%s,"dns_public":[%s],"dns_default":%s}\n' \
+		"$(jesc "${enc:-sae-mixed}")" "$hidden" "$isolate" "$maxassoc" "$list" "$dns_default"
+}
+
+# The radios the form may offer, and what the installed hostapd can do. A radio that is
+# switched off (disabled 1) is only reported: nothing here switches it on.
+method_radios() {
+	local r band off list="" sae=false owe=false
+	for r in $(uci -q show wireless | sed -n 's/^wireless\.\([A-Za-z0-9_]*\)=wifi-device$/\1/p'); do
+		band=$(uci -q get "wireless.$r.band")
+		off=false
+		[ "$(uci -q get "wireless.$r.disabled")" = 1 ] && off=true
+		list="$list${list:+,}{\"name\":\"$(jesc "$r")\",\"band\":\"$(jesc "$band")\",\"disabled\":$off}"
+	done
+	# hostapd -v<feature> exits 0 when the build has the feature.
+	/usr/sbin/hostapd -vsae >/dev/null 2>&1 && sae=true
+	/usr/sbin/hostapd -vowe >/dev/null 2>&1 && owe=true
+	printf '{"radios":[%s],"sae":%s,"owe":%s}\n' "$list" "$sae" "$owe"
+}
+
+# Missing, foreign or broken parts, as the script lists them: [{code, arg}].
+method_check() {
+	local out
+	out=$("$WIFI" check 2>/dev/null)
+	case $out in
+		'['*) printf '{"checks":%s}\n' "$out" ;;
+		*)    emit_error "check_failed" "cannot check the Wi-Fi network" ;;
+	esac
+}
+
+# Prints the reason when a value of the form is wrong, nothing when it is fine.
+bad_form() {
+	local enc="$1" ssid="$2" key="$3" bands="$4" maxassoc="$5" dns="$6" b s
+	[ -n "$ssid" ] && [ "$(bytes "$ssid")" -le 32 ] && [ "$(no_ctrl "$ssid")" = "$ssid" ] || { echo "ssid must be 1 to 32 characters"; return; }
+	case $enc in
+		sae-mixed|sae|psk2|owe|none) ;;
+		*) echo "bad encryption"; return ;;
+	esac
+	if [ -n "$key" ]; then
+		[ "$(bytes "$key")" -ge 8 ] && [ "$(bytes "$key")" -le 63 ] && [ "$(printf '%s' "$key" | LC_ALL=C tr -d '\040-\176' | wc -c)" -eq 0 ] || { echo "password must be 8 to 63 printable ASCII characters"; return; }
+	fi
+	[ -n "$bands" ] || { echo "bands required"; return; }
+	for b in $(printf '%s' "$bands" | tr ',' ' '); do
+		case $b in 2g|5g) ;; *) echo "bad band"; return ;; esac
+	done
+	case $maxassoc in ''|*[!0-9]*) echo "bad client limit"; return ;; esac
+	[ "$maxassoc" -le 250 ] || { echo "bad client limit"; return; }
+	for s in $(printf '%s' "$dns" | tr ',' ' '); do
+		printf '%s' "$s" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || { echo "bad DNS server"; return; }
+		[ -z "$(printf '%s' "$s" | tr '.' '\n' | awk '$1 > 255')" ] || { echo "bad DNS server"; return; }
+		# The router's own addresses would be answered by the router's dnsmasq, Ziti or not.
+		case $s in 0.*|127.*) echo "DNS server is an address of the router"; return ;; esac
+		if ip -4 -o addr show 2>/dev/null | sed -n 's/^.* inet \([0-9.]*\)\/.*$/\1/p' | grep -qxF "$s" \
+			|| [ "$s" = "$(uci -q get network.ziti_wifi.ipaddr)" ]; then
+			echo "DNS server is an address of the router"
+			return
+		fi
+	done
+}
+
+# The encryption of the existing access point, empty when there is none.
+old_encryption() {
+	local sec e
+	for sec in ziti_wifi_2g ziti_wifi_5g; do
+		e=$(uci -q get "wireless.$sec.encryption") && { echo "$e"; return; }
+	done
+}
+
+method_apply() {
+	local ssid key enc bands ident hidden isolate maxassoc confirm dns="" has_dns=0 bad pf
+	ARGS="$(cat)"
+	ssid=$(field ssid)
+	key=$(field key)
+	enc=$(field encryption)
+	bands=$(field bands)
+	ident=$(field identity)
+	# An open network has no password to hand on.
+	case $enc in none|owe) key="" ;; esac
+	hidden=$(field hidden)
+	isolate=$(field isolate)
+	maxassoc=$(field maxassoc)
+	confirm=$(field confirm_open)
+	dns=$(field dns_public) && has_dns=1
+	# Commas or blanks between the servers; the file gets single blanks.
+	dns=$(printf '%s' "$dns" | tr ',' ' ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')
+	# Missing optional fields mean the plain defaults.
+	[ "$hidden" = "true" ] || [ "$hidden" = "1" ] && hidden=1 || hidden=0
+	[ "$isolate" = "false" ] || [ "$isolate" = "0" ] && isolate=0 || isolate=1
+	[ -n "$maxassoc" ] || maxassoc=0
+	[ -n "$enc" ] || enc='sae-mixed'
+
+	bad=$(bad_form "$enc" "$ssid" "$key" "$bands" "$maxassoc" "$dns")
+	if [ -n "$bad" ]; then
+		emit_error "invalid_args" "$bad"
+		return
+	fi
+	# The 64-digit hex string (a raw PSK) is not a password for SAE.
+	case $enc in
+		sae|sae-mixed)
+			if [ "$(bytes "$key")" -eq 64 ] && [ -z "$(printf '%s' "$key" | tr -d '0-9A-Fa-f')" ]; then
+				emit_error "invalid_args" "password must not be 64 hex digits with WPA3"
+				return
+			fi ;;
+	esac
+	if [ -z "$key" ]; then
+		# Only an existing network that already has a password keeps it.
+		case $enc in
+			none|owe) ;;
+			*) if ! uci -q get network.ziti_wifi >/dev/null; then
+				emit_error "invalid_args" "password required"
+				return
+			fi
+			# An open network has no password to keep.
+			case $(old_encryption) in ''|none|owe)
+				emit_error "invalid_args" "password required"
+				return ;;
+			esac ;;
+		esac
+	fi
+	if [ -z "$ident" ]; then
+		emit_error "no_identity" "choose an identity"
+		return
+	fi
+	if ! valid_id "$ident"; then
+		emit_error "invalid_args" "bad identity id"
+		return
+	fi
+	if [ ! -s "$IDENT_DIR/$ident.json" ]; then
+		emit_error "not_found" "no such identity"
+		return
+	fi
+	if [ "$enc" = none ] && [ "$confirm" != "true" ] && [ "$confirm" != "1" ]; then
+		emit_error "open_not_confirmed" "an open network needs confirmation"
+		return
+	fi
+
+	job_lock || return
+	# With the lock held and no job running, any file here is left from a killed call.
+	rm -f "$JOB_DIR"/params.*
+	pf=$(umask 077; mktemp -p "$JOB_DIR" params.XXXXXX) || {
+		rm -rf "$JOB_DIR/lock"
+		emit_error "io_error" "cannot create staging file"
+		return
+	}
+	{
+		printf 'SSID=%s\n' "$ssid"
+		[ -n "$key" ] && printf 'KEY=%s\n' "$key"
+		printf 'ENCRYPTION=%s\nBANDS=%s\nIDENTITY=%s\nHIDDEN=%s\nISOLATE=%s\nMAXASSOC=%s\n' \
+			"$enc" "$bands" "$ident" "$hidden" "$isolate" "$maxassoc"
+		# Left out: the script derives the default from the mode. Present and empty: none.
+		[ "$has_dns" = 1 ] && printf 'DNS_PUBLIC=%s\n' "$dns"
+	} > "$pf"
+	job_start apply do_apply "$pf" "$key"
+}
+
+# The script deletes the file it is given; this removes it if the script never ran.
+do_apply() {
+	run_script "$2" apply "$1"
+	rm -f "$1"
+}
+
+method_set_identity() {
+	local id out rc
+	ARGS="$(cat)"
+	id=$(field id)
+	if [ -n "$id" ]; then
+		valid_id "$id" || { emit_error "invalid_args" "bad identity id"; return; }
+		[ -s "$IDENT_DIR/$id.json" ] || { emit_error "not_found" "no such identity"; return; }
+	fi
+	# Under the job lock: not while the network is being built or removed.
+	job_lock || return
+	out=$("$WIFI" set-identity "$id" 2>/dev/null)
+	rc=$?
+	rm -rf "$JOB_DIR/lock"
+	if [ "$rc" -eq 0 ]; then
+		printf '{"ok":true}\n'
+		return
+	fi
+	# The script names the reason on its last line; router_choice_needed is the usual one.
+	case $(printf '%s\n' "$out" | tail -n 1) in
+		"error router_choice_needed"*) emit_error "router_choice_needed" "" ;;
+		*) emit_error "reload_failed" "cannot start the Wi-Fi connection" ;;
+	esac
+}
+
+method_set_enabled() {
+	local en cmd=disable
+	ARGS="$(cat)"
+	en=$(field enabled)
+	{ [ "$en" = "true" ] || [ "$en" = "1" ]; } && cmd=enable
+	uci -q get network.ziti_wifi >/dev/null || { emit_error "no_network" "there is no Wi-Fi network"; return; }
+	job_lock || return
+	job_start "$cmd" run_script "" "$cmd"
+}
+
+# Also without a network: what a removal that was cut short (a power loss) has left goes too.
+method_delete() {
+	job_lock || return
+	job_start delete run_script "" teardown
+}
+
+# ---------- dispatch ----------
+
+case "${1:-}" in
+	list)
+		cat <<'EOF'
+{
+	"status":       { },
+	"config":       { },
+	"radios":       { },
+	"check":        { },
+	"apply":        { "ssid": "", "key": "", "encryption": "", "bands": "", "identity": "", "hidden": false, "isolate": true, "dns_public": "", "maxassoc": 0, "confirm_open": false },
+	"set_identity": { "id": "" },
+	"set_enabled":  { "enabled": false },
+	"delete":       { },
+	"job_status":   { }
+}
+EOF
+		;;
+	call)
+		case "${2:-}" in
+			status)       method_status ;;
+			config)       method_config ;;
+			radios)       method_radios ;;
+			check)        method_check ;;
+			apply)        method_apply ;;
+			set_identity) method_set_identity ;;
+			set_enabled)  method_set_enabled ;;
+			delete)       method_delete ;;
+			job_status)   method_job_status ;;
+			*)            emit_error "no_method" "unknown method" ;;
+		esac
+		;;
+	*)
+		emit_error "usage" "expected: list | call <method>"
+		;;
+esac

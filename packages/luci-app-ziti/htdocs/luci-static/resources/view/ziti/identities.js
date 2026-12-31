@@ -59,7 +59,9 @@ function backendError(err) {
 	case 'not_found':      return _('The identity no longer exists.');
 	case 'not_loaded':     return _('The router does not use this identity. Choose it for the router first.');
 	case 'in_use_router':  return _('This identity is used by the router. Choose another identity or None first.');
+	case 'in_use_wifi':    return _('This identity is used by the Wi-Fi network. Change the Wi-Fi identity first.');
 	case 'choose_failed':  return _('Cannot change the router identity.');
+	case 'choose_partial': return _('The router identity changed, but the Wi-Fi service did not follow. Open the Wi-Fi tab and press Check.');
 	case 'remove_failed':  return _('Cannot remove the identity.');
 	case 'invalid_args':   return _('The identity name is not valid.');
 	case 'busy':           return _('Another operation is still running. Try again when it finishes.');
@@ -261,9 +263,11 @@ return view.extend({
 		ids.forEach(function (it) {
 			// The chosen identity cannot be deleted; with no choice made, delete stays allowed.
 			var chosen = (mode == 'id' && it.id == choice.id);
+			// The Wi-Fi package (when installed) reports the identity its network uses.
+			var wifi = (it.wifi === true);
 			rows.push(E('tr', { 'class': 'tr' }, [
 				// In a list: LuCI puts a lone string into the page as HTML.
-				E('td', { 'class': 'td' }, [ it.name ]),
+				E('td', { 'class': 'td' }, wifi ? [ it.name, E('div', { 'class': 'cbi-value-description' }, _('Used by the Wi-Fi network')) ] : [ it.name ]),
 				E('td', { 'class': 'td' }, [ it.controller || '-' ]),
 				E('td', { 'class': 'td' }, E('span', { 'class': it.status == 'active' ? 'label success' : it.status == 'unused' ? 'label' : 'label warning' }, statusLabel(it.status))),
 				E('td', { 'class': 'td' }, radio(it.id, it.name)),
@@ -280,8 +284,9 @@ return view.extend({
 				}, it.enabled ? _('Disable') : _('Enable')) : '-'),
 				E('td', { 'class': 'td' }, E('button', {
 					'class': 'btn cbi-button cbi-button-remove',
-					'disabled': (readonly || chosen) || null,
-					'title': chosen ? _('This identity is used by the router. Choose another identity or None first.') : null,
+					'disabled': (readonly || chosen || wifi) || null,
+					'title': chosen ? _('This identity is used by the router. Choose another identity or None first.') :
+						wifi ? _('This identity is used by the Wi-Fi network. Change the Wi-Fi identity first.') : null,
 					'click': ui.createHandlerFn(this, remove, it.id, it.name)
 				}, _('Remove')))
 			]));
