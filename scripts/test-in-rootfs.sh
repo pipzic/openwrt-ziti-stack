@@ -53,7 +53,7 @@ expect_equal() {
 check_update() {
 	local i=0 st
 	/usr/libexec/rpcd/ziti call check_update </dev/null >/dev/null
-	while [ "$i" -lt 60 ]; do
+	while [ "$i" -lt 180 ]; do
 		st="$(/usr/libexec/rpcd/ziti call job_status </dev/null)"
 		if [ "$(echo "$st" | jsonfilter -e '@.running')" != true ]; then
 			echo "$st" | jsonfilter -e '@.result'
@@ -63,6 +63,13 @@ check_update() {
 		i=$((i + 1))
 	done
 	fail "check_update did not finish: $st; $(ls -l /var/run/ziti-job 2>&1 | tr '\n' ' '); $(ps 2>&1 | tr '\n' ' ')"
+}
+
+# The check refreshes every repository of the router, so a transfer that the OpenWrt server breaks
+# fails it too. Leaves the answer in $result.
+check_update_answers() {
+	result="$(check_update)"
+	[ -n "$(echo "$result" | jsonfilter -e '@.installed')" ]
 }
 
 # Everything the other cases install, with many tries: the OpenWrt server breaks transfers.
@@ -90,9 +97,8 @@ case_install() {
 	/usr/libexec/rpcd/ziti list | jsonfilter -e '@.set_identity' >/dev/null || fail "rpcd set_identity"
 
 	/usr/libexec/rpcd/ziti list | jsonfilter -e '@.check_update' >/dev/null || fail "rpcd list"
-	result="$(check_update)"
+	retry check_update_answers || fail "check_update reports no installed version: $result"
 	echo "$result"
-	[ -n "$(echo "$result" | jsonfilter -e '@.installed')" ] || fail "check_update reports no installed version"
 	expect_equal "feed in check_update" "$(echo "$result" | jsonfilter -e '@.feed')" "$FEED/packages.adb"
 
 	# The mixed-architecture database must stay usable for later commands.
