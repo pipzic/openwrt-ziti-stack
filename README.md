@@ -63,7 +63,7 @@ For the separate Wi-Fi, run `apk add luci-app-ziti-wifi` and open the new **Wi-F
 
 ## Read more
 
-| | |
+| Page | What you find there |
 |---|---|
 | [How it works](docs/how-it-works.md) | What goes through the tunnel and what happens when it breaks |
 | [Settings](docs/settings.md) | Every option and its default |
