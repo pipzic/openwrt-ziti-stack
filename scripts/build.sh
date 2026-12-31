@@ -83,7 +83,7 @@ find_package() {
 check_dependencies() {
   local apk="$SDK_DIR/staging_dir/host/bin/apk"
   local base="$DOWNLOADS/$release"
-  local apk_root="$WORK_DIR/apk-root" kmods
+  local apk_root="$WORK_DIR/apk-root" kmods _
   mkdir -p "$apk_root/etc/apk/cache" "$apk_root/lib/apk/db" "$apk_root/tmp" "$apk_root/var/log"
   : > "$apk_root/etc/apk/world"
   : > "$apk_root/lib/apk/db/installed"
@@ -95,14 +95,19 @@ check_dependencies() {
   [[ "$(printf '%s' "$kmods" | grep -c '^')" == 1 ]] \
     || die "expected one kmods directory, got: ${kmods:-none}"
 
-  timeout 300 "$apk" \
-    --root "$apk_root" --arch "$ARCH" --allow-untrusted --no-cache --no-progress --timeout 30 \
-    --repository "$base/targets/$TARGET/packages/packages.adb" \
-    --repository "$base/targets/$TARGET/kmods/$kmods/packages.adb" \
-    --repository "$base/packages/$ARCH/base/packages.adb" \
-    --repository "$base/packages/$ARCH/luci/packages.adb" \
-    --repository "$base/packages/$ARCH/packages/packages.adb" \
-    add --simulate --no-scripts "$RELEASE_DIR"/*.apk
+  # The OpenWrt server breaks transfers. A dependency that is really missing fails every time.
+  for _ in 1 2 3 4 5; do
+    timeout 300 "$apk" \
+      --root "$apk_root" --arch "$ARCH" --allow-untrusted --no-cache --no-progress --timeout 30 \
+      --repository "$base/targets/$TARGET/packages/packages.adb" \
+      --repository "$base/targets/$TARGET/kmods/$kmods/packages.adb" \
+      --repository "$base/packages/$ARCH/base/packages.adb" \
+      --repository "$base/packages/$ARCH/luci/packages.adb" \
+      --repository "$base/packages/$ARCH/packages/packages.adb" \
+      add --simulate --no-scripts "$RELEASE_DIR"/*.apk && return
+    sleep 10
+  done
+  return 1
 }
 
 WORK_DIR="$(mktemp -d /tmp/openwrt-ziti-build.XXXXXX)"

@@ -886,6 +886,8 @@ render_wireless() {
 		if [ -n "$P_W" ]; then want_opt "wireless.$sec" ieee80211w "$P_W"; else want_none "wireless.$sec" ieee80211w; fi
 		if [ -n "$P_K" ]; then want_opt "wireless.$sec" ieee80211k "$P_K"; else want_none "wireless.$sec" ieee80211k; fi
 		if [ -n "$P_V" ]; then want_opt "wireless.$sec" bss_transition "$P_V"; else want_none "wireless.$sec" bss_transition; fi
+		# A RADIUS server could put a device into another network.
+		want_none "wireless.$sec" dynamic_vlan
 		want_opt "wireless.$sec" disabled "$dis"
 	done
 	want_ours_gone wireless "$keep"
@@ -1496,6 +1498,15 @@ collect_checks() {
 			if [ "$(uci -q get "wireless.$dev" 2>/dev/null)" != wifi-device ]; then chk no_radio "$b"
 			elif radio_off "$dev"; then chk radio_off "$b"; fi
 			[ "$(uci -q get "wireless.$s.network" 2>/dev/null)" = "$PKG" ] || chk ap_attached_elsewhere "$s"
+			[ "$(uci -q get "wireless.$s.mode" 2>/dev/null)" = ap ] || chk ap_mode "$s"
+			case "$(uci -q get "wireless.$s.dynamic_vlan" 2>/dev/null)" in ''|0) ;; *) chk ap_vlan "$s" ;; esac
+		done
+		# A Wi-Fi VLAN gives the devices with a certain password another network. Without "iface"
+		# it belongs to every access point.
+		for z in $(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-vlan$/\1/p'); do
+			i=$(uci -q get "wireless.$z.iface" 2>/dev/null)
+			case " ${i:-ziti_wifi_2g} " in *" ziti_wifi_2g "*|*" ziti_wifi_5g "*) ;; *) continue ;; esac
+			[ "$(uci -q get "wireless.$z.network" 2>/dev/null)" = "$PKG" ] || chk foreign_vlan "$z"
 		done
 		[ "$found" = 1 ] || chk missing wireless
 		# Other zones that hold the bridge, and dnsmasq that leaves it out.

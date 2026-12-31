@@ -426,3 +426,21 @@ msgstr "Серверы для имён, которых нет в Ziti. Запр�
 
 msgid "Repair creates every part of the network again with the settings below."
 msgstr "«Исправить» заново создаёт все части сети с настройками, указанными ниже."
+
+msgid "The access point %s has another mode now, so devices cannot connect to it."
+msgstr "У точки доступа %s изменён режим работы, устройства не могут к ней подключиться."
+
+msgid "Dynamic VLAN is on for the access point %s. It can put devices into another network, past Ziti."
+msgstr "Для точки доступа %s включено динамическое назначение VLAN. Оно может направить устройства в другую сеть, в обход Ziti."
+
+msgid "The Wi-Fi VLAN %s also belongs to this Wi-Fi and can put devices into another network, past Ziti. In /etc/config/wireless, set its option \"iface\" to your other access points."
+msgstr "Wi-Fi VLAN %s действует и в этой сети и может направить устройства в другую сеть, в обход Ziti. В /etc/config/wireless укажите в его параметре \"iface\" только другие точки доступа."
+
+msgid "All Wi-Fi settings"
+msgstr "Все параметры Wi-Fi"
+
+msgid "Open the Wireless page"
+msgstr "Открыть «Беспроводная сеть»"
+
+msgid "Everything else, such as a MAC filter or roaming, is set there for each access point and stays when you save here. Do not change Network, Mode and RADIUS Dynamic VLAN Assignment there: devices could get past Ziti or lose the network."
+msgstr "Остальное, например MAC-фильтр и роуминг, задаётся там для каждой точки доступа и сохраняется, когда вы меняете настройки здесь. Не меняйте там «Сеть», «Режим работы» и динамическое назначение VLAN: устройства могут пойти в обход Ziti или потерять сеть."

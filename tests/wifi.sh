@@ -1344,6 +1344,24 @@ zw check
 expect_contains "check: access point attached elsewhere" "$OUT" '{"code":"ap_attached_elsewhere","arg":"ziti_wifi_2g"}'
 new_env
 apply
+uci set wireless.ziti_wifi_2g.mode=sta; uci set wireless.ziti_wifi_5g.dynamic_vlan=1
+uci set wireless.ziti_wifi_5g.macfilter=allow; uci commit wireless
+printf "config wifi-vlan 'all'\n\toption vid '7'\n\toption network 'lan'\n" >> "$E/conf/wireless"
+printf "config wifi-vlan 'home'\n\toption vid '7'\n\toption network 'lan'\n\toption iface 'default_radio0'\n" >> "$E/conf/wireless"
+printf "config wifi-vlan 'second'\n\toption vid '7'\n\toption network 'lan'\n\toption iface 'default_radio0 ziti_wifi_5g'\n" >> "$E/conf/wireless"
+printf "config wifi-vlan 'inside'\n\toption vid '8'\n\toption network 'ziti_wifi'\n" >> "$E/conf/wireless"
+zw check
+expect_contains "check: access point in another mode" "$OUT" '{"code":"ap_mode","arg":"ziti_wifi_2g"}'
+expect_contains "check: dynamic VLAN" "$OUT" '{"code":"ap_vlan","arg":"ziti_wifi_5g"}'
+expect_contains "check: a VLAN of every access point" "$OUT" '{"code":"foreign_vlan","arg":"all"}'
+expect_contains "check: a VLAN that names ours" "$OUT" '{"code":"foreign_vlan","arg":"second"}'
+expect_equal "check: a VLAN of other access points, or into this network, is fine" "$(printf '%s' "$OUT" | grep -c '"home"\|"inside"')" 0
+apply
+zw check
+expect_equal "check: a change on the page puts mode and VLAN back" "$(printf '%s' "$OUT" | grep -c 'ap_mode\|ap_vlan')" 0
+expect_equal "check: what else is set for the access point stays" "$(uci get wireless.ziti_wifi_5g.macfilter)" allow
+new_env
+apply
 uci -q delete ziti.main.identity; uci commit ziti
 zw check
 expect_contains "check: the router's choice is unset" "$OUT" '{"code":"router_choice_needed","arg":""}'

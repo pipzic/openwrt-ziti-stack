@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-ziti-wifi
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=38
+PKG_RELEASE:=39
 
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=openwrt-ziti-stack contributors

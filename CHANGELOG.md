@@ -4,6 +4,13 @@ Package versions are `<ziti-edge-tunnel version>-r<PACKAGE_RELEASE>`, for exampl
 
 Releases r6 to r21 were test builds and were not published. r22 is the first published release after r5. Each entry lists what changed since the build before it.
 
+## 1.22.1-r39 - 2026-12-31
+
+### Added
+
+- **A link from the Wi-Fi page to all settings of the access points** (Network > Wireless), such as a MAC filter or roaming. What is set there stays when you save on the Wi-Fi page.
+- The Wi-Fi page warns when a change made elsewhere lets devices past Ziti: an access point moved to another network, dynamic VLAN, or a Wi-Fi VLAN that belongs to every access point. **Check** also finds an access point in another mode. **Repair** puts back everything that belongs to this network.
+
 ## 1.22.1-r38 - 2026-12-31
 
 The web interface is easier to read, and each choice is made in one place.

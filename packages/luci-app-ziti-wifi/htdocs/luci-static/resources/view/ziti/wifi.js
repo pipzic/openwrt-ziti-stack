@@ -113,6 +113,9 @@ function checkText(c) {
 	case 'dnsmasq_excludes':       return _('The router\'s DHCP server was told to ignore this Wi-Fi.');
 	case 'default_route_missing':  return _('The route into the router\'s Ziti connection is missing.');
 	case 'ap_attached_elsewhere':  return _('The access point %s was moved to another network.').format(arg);
+	case 'ap_mode':                return _('The access point %s has another mode now, so devices cannot connect to it.').format(arg);
+	case 'ap_vlan':                return _('Dynamic VLAN is on for the access point %s. It can put devices into another network, past Ziti.').format(arg);
+	case 'foreign_vlan':           return _('The Wi-Fi VLAN %s also belongs to this Wi-Fi and can put devices into another network, past Ziti. In /etc/config/wireless, set its option "iface" to your other access points.').format(arg);
 	case 'no_radio':               return _('No radio for %s.').format(bandName(arg));
 	case 'radio_off':              return _('The %s radio is off. Turn it on under Network > Wireless.').format(bandName(arg));
 	case 'tunnel_not_running':     return _('The Ziti connection of this Wi-Fi is not running.');
@@ -128,7 +131,7 @@ function checkText(c) {
 // Changes made by hand that can open a way past Ziti or break the network.
 function openings(st) {
 	return (st.checks || []).filter(function (c) {
-		return /^(foreign_zone|foreign_forwarding|in_source_zones|dnsmasq_excludes|missing)$/.test(c.code);
+		return /^(foreign_zone|foreign_forwarding|foreign_vlan|ap_attached_elsewhere|ap_vlan|in_source_zones|dnsmasq_excludes|missing)$/.test(c.code);
 	});
 }
 
@@ -541,6 +544,11 @@ return view.extend({
 		o.depends('_override_dns_public', '1');
 		o.datatype = 'ip4addr("nomask")';
 		o.placeholder = '1.1.1.1';
+
+		if (exists)
+			s.option(common.Content, '_wireless').node = common.row(_('All Wi-Fi settings'),
+				E('a', { 'class': 'btn cbi-button', 'href': L.url('admin/network/wireless') }, _('Open the Wireless page')),
+				_('Everything else, such as a MAC filter or roaming, is set there for each access point and stays when you save here. Do not change Network, Mode and RADIUS Dynamic VLAN Assignment there: devices could get past Ziti or lose the network.'));
 
 		this.footer = E('div', { 'class': 'cbi-page-actions' }, [
 			E('button', {

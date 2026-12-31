@@ -26,6 +26,8 @@ apk add luci-app-ziti-wifi
 
 The bands (2.4 and 5 GHz) and the encryption (WPA2 and WPA3 together) have good defaults. Under **Additional settings** you can hide the name, let the devices see each other, limit their number, or set other DNS servers.
 
+Everything else (a MAC filter, roaming and so on) is on the page **Network > Wireless**, where the access points of this network are listed like any other. The link **Open the Wireless page** leads there. What you set there stays when you save on this tab. Do not change Network, Mode and RADIUS Dynamic VLAN Assignment there: devices could get past Ziti or lose the network. If they can get past Ziti, the tab shows a red warning. **Check** finds all three, and **Repair** puts them back.
+
 The network is closed before its name appears on the air, so there is no moment without protection. The tab then says in plain words whether the network works now.
 
 ## Which identity to choose
@@ -69,6 +71,7 @@ A new firmware does not contain the package. If you kept the settings, the Wi-Fi
 - The second tunnel reaches its controller over the normal routes of the router. If the router itself sends everything through an exit, this path may go through the exit too.
 - Public DNS servers must not be addresses of the router. Its own DNS would answer even when Ziti is down. The form refuses them.
 - While the firewall is stopped by hand (`service firewall stop`), the router's own DNS answers this network. The names that a device looks up then leave the router. The devices still reach nothing.
+- A Wi-Fi VLAN (`config wifi-vlan` in `/etc/config/wireless`) without the option `iface` belongs to every access point, this network included, and can put a device into another network. The tab warns about it, but does not change it: it is not part of this network.
 - If the routing rules are removed by hand, a Wi-Fi with an identity of its own can get into the tunnel of the router. It still does not get past Ziti.
 - A band without a radio, or with a radio that is off, is skipped, and the tab says so. Changing the network interrupts other Wi-Fi networks on the same radio for a moment.
 
