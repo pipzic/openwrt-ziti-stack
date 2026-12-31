@@ -36,9 +36,9 @@ Three words are used below:
 
 ## What goes into the tunnel
 
-The controller decides. Each service says which addresses and names it intercepts, and the tunneler adds a route for them. Traffic to any other address uses your normal internet connection.
+The controller decides. Its policies say what the router may do: a Dial policy lets the router and its LAN use a service, and a Bind policy lets the router offer one. The settings of each service name the addresses that belong to it (OpenZiti calls this *intercept*), and the tunnel software sends traffic for these addresses into the tunnel. Traffic to any other address uses your normal internet connection.
 
-A service that carries all IPv4 traffic must intercept `0.0.0.0/1` and `128.0.0.0/1`. With `0.0.0.0/0` the tunneler would have to add a second default route, which it cannot do on a router.
+**Sending all traffic through Ziti.** Use a service that intercepts `0.0.0.0/1` and `128.0.0.0/1`. Together they cover all IPv4 addresses. A service with `0.0.0.0/0` does not work on a router, because the tunneler would have to add a second default route and cannot.
 
 With such a full tunnel, replies to connections from the internet (port forwards, SSH from outside) would follow the tunnel too and get lost. The watchdog marks these connections and keeps their replies outside the tunnel.
 
@@ -56,18 +56,18 @@ The watchdog applies the choice within a few seconds, whoever made it. The tunne
 - **Only you change the choice.** A newly enrolled identity is chosen automatically only when the list was empty.
 - **The Identities page shows who uses each identity:** the router, the Wi-Fi network, or nobody. Nothing is chosen there.
 - **The identity in use cannot be removed.** Choose another one, or None, first. Enable and Disable work only for the identity of the router.
-- **After an update from r35 or older** nothing changes: without a choice the router loads every enabled identity, as before, and the Status page asks you to choose. If exactly one is enabled when you enroll another, the enabled one is chosen for you. If several are enabled, enrolling is refused until you choose.
+- **After an update from package release r35 or older** nothing changes: without a choice the router loads every enabled identity, as before, and the Status page asks you to choose. If exactly one is enabled when you enroll another, the enabled one is chosen for you. If several are enabled, enrolling is refused until you choose.
 - **State.** What the tunneler learns at run time (names, on/off) is in `/etc/ziti/state/<id>/`. It is removed together with the identity.
 
 ## The watchdog
 
 ### When the tunnel fails
 
-1. After several failed checks in a row (3 by default) the watchdog turns the bypass on. The tunnel keeps running, so that it can reconnect.
+1. After several failed checks in a row (3 by default, 5 seconds apart) the watchdog turns the bypass on. A check that gets no answer waits up to 12 seconds, so this can take longer. The tunnel keeps running, so that it can reconnect.
 2. It restarts the tunnel if the tunnel does not respond, stays disconnected although the internet works, or has lost its routes. The pauses between restarts grow from 30 seconds to 30 minutes.
 3. After several good checks in a row (2 by default) traffic returns to the tunnel.
 
-During bypass, traffic uses your normal routes and your normal public address. Traffic that has no route outside the tunnel is refused.
+During bypass, your internet keeps working. Traffic uses your normal routes and your normal public address. Traffic that has no route outside the tunnel is refused. If you would rather have no access than the wrong path, turn on [**Block services on failure**](#blocking-on-failure).
 
 The watchdog never starts a tunnel that you stopped. After a reboot, the autostart setting decides.
 
@@ -134,7 +134,7 @@ flowchart TD
 
 By default a broken tunnel means that traffic to service addresses goes out through your normal connection. With **Block services on failure** it is refused instead. The watchdog remembers the addresses and names of the services while the tunnel works, and refuses exactly these when it does not.
 
-The routes of the tunnel vanish at the moment its process ends, before the next check. To cover that gap, the watchdog keeps two extra rules for each remembered service address while the tunnel is meant to run. Traffic from the source zones to such an address may use only a route that is at least as specific; otherwise it is refused. A more specific route of your own still works.
+The routes of the tunnel vanish at the moment its process ends, before the next check. To cover that gap, the watchdog keeps two extra rules for each remembered service address while the tunnel is meant to run. When the route of the tunnel is gone, these rules refuse traffic from the source zones to that address. A route of your own for the same addresses, or for a part of them, still works.
 
 Limits:
 
@@ -180,11 +180,11 @@ Your DNS servers stay in use: those of your provider, those of the WAN interface
 
 A DNS server that you reach only through the tunnel works like any other service: add a rule for its domain under Forwards, and let a service intercept its address. It answers only while the tunnel works.
 
-**Why 198.18.0.0/16.** The tunneler gives each service name an address of its own. The upstream default is `100.64.0.0/10`, but OpenWrt's protection against DNS rebinding drops such answers, and you would have to turn it off. Answers from `198.18.0.0/16` pass, so the package uses that range. It is fixed. Do not use the package in a network that already has these addresses.
+**Why 198.18.0.0/16.** The tunneler gives each service name an address of its own. The upstream default is `100.64.0.0/10`, but OpenWrt's protection against DNS rebinding drops such answers, and you would have to turn it off. Answers from `198.18.0.0/16` pass, so the package uses that range. It is fixed. A Wi-Fi network with an identity of its own runs a second tunnel, and that one uses `198.19.0.0/16`. Do not use the package in a network that already has these addresses.
 
 Good to know:
 
 - The tunneler writes its own DNS line to `/var/run/ziti-edge-tunnel/resolv.conf` and leaves `/etc/resolv.conf` alone, although its log names that file.
 - DNS servers with `@interface` or `@source` are not used to look up controllers and routers.
-- Changes to the settings are written in several steps. If the watchdog is killed in the middle, part of a change can wait for the next commit.
+- A settings change is written in several steps. If the watchdog is killed in the middle, part of the change waits until the next time you save settings.
 - With several dnsmasq instances, only the first one is changed.

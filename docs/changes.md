@@ -33,7 +33,7 @@ Not touched: your DNS servers, rebind protection, `/etc/hosts`, your own forward
 
 ## Routing rules and tables
 
-With the default settings. `ip rule` and `ip route show table <name>` show them; `ip -N rule` prints numbers instead of names.
+You need this table only when you look for a conflict with other routing software; there is nothing to set up. It shows the default settings. `ip rule` and `ip route show table <name>` show them; `ip -N rule` prints numbers instead of names.
 
 | Priority | What it does | When |
 |---|---|---|
@@ -62,7 +62,7 @@ With another `bypass_priority` or `bypass_table` all numbers move along. The nam
 The removal stops both services and takes away the rules, the tables, the firewall sections and the dnsmasq changes, and puts your `strictorder` back. What stays:
 
 - Your identities and state in `/etc/ziti/`, changed settings, and the group `ziti`, so that you can install again.
-- The key and the feed list. Remove them as shown in the [README](../README.md#turn-off-or-remove).
+- The key and the feed list. [Remove them](update-and-remove.md#remove-the-packages) after the packages.
 - Some files in `/var/run` until the next reboot.
 
 If the cleanup fails, for example because the router loses power, rules or settings can stay behind. A reboot removes the rules and tables.

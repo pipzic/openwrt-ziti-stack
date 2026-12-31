@@ -3,7 +3,7 @@ name: build
 on:
   push:
     branches: [master]
-    paths-ignore: ['**.md', 'LICENSE', 'NOTICE', 'install.sh']
+    paths-ignore: ['**.md', 'docs/images/**', 'LICENSE', 'NOTICE', 'install.sh']
   workflow_dispatch:
   # Called by new-release.yml with the releases it found. They are added to the release list
   # for this run only (the config job), and committed after the tests pass (the record job).

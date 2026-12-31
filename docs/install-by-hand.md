@@ -1,4 +1,9 @@
-# Install by hand
+# Install and enroll by hand
+
+- [Install the packages](#install-the-packages)
+- [Enroll an identity](#enroll-an-identity)
+
+## Install the packages
 
 [`install.sh`](../install.sh) adds the package feed and installs the packages that you name, or `ziti-edge-tunnel` alone if you name none. The official OpenWrt feeds must stay enabled, because they contain what the packages depend on.
 
@@ -32,3 +37,21 @@ Or do the same steps yourself. Paste this over SSH:
   apk add ziti-edge-tunnel                       # optional: luci-app-ziti
 )
 ```
+
+## Enroll an identity
+
+The **Identities** page of the web interface does this for you. Without the web interface, copy the `.jwt` file from your controller to `/tmp/device.jwt` on the router and run:
+
+```sh
+ziti-edge-tunnel enroll --jwt /tmp/device.jwt --identity /etc/ziti/identities/device.json
+chmod 600 /etc/ziti/identities/device.json
+rm /tmp/device.jwt
+uci set ziti.main.identity=device
+uci commit ziti
+```
+
+- `enroll` turns the one-time token into the identity file `device.json`. The file holds a private key, so `chmod 600` keeps other users away from it.
+- `rm` deletes the token. It is no longer needed, because a token works only once.
+- The last two lines make the router use this identity. The watchdog applies the choice within a few seconds and restarts the tunnel. The name must be the file name without `.json`, may contain only letters, digits, `.`, `_` and `-`, and cannot be `config` or `none`.
+
+Skip the last two lines if the router already uses another identity and should keep it. If no identity is chosen on the Settings page, the router loads every enabled file in `/etc/ziti/identities/`, this one too. [Which identity the router uses](how-it-works.md#which-identity-the-router-uses) explains the choice.
